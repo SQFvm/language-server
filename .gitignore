@@ -318,6 +318,7 @@ libsqfvm.*
 .*project
 
 # CMake
+/build*/
 CMakeCache.txt
 CMakeFiles
 CMakeScripts
@@ -357,3 +358,6 @@ git_sha1.cpp
 
 #vcpkg installed packages
 **/vcpkg_installed/
+
+# VS Code extension packages
+/clients/vscode/*.vsix
