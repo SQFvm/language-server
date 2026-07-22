@@ -28,9 +28,14 @@ namespace sqlite_orm { \
     }; \
     template<> \
     struct row_extractor<TYPE> { \
-        TYPE extract(sqlite3_stmt* stmt, int column_index) { \
-            auto value = sqlite3_column_int64(stmt, column_index); \
-            return static_cast<TYPE>(value); \
+        TYPE extract(const char* column_text) const { \
+            return static_cast<TYPE>(row_extractor<PRIMITIVE>{}.extract(column_text)); \
+        } \
+        TYPE extract(sqlite3_stmt* stmt, int column_index) const { \
+            return static_cast<TYPE>(row_extractor<PRIMITIVE>{}.extract(stmt, column_index)); \
+        } \
+        TYPE extract(sqlite3_value* value) const { \
+            return static_cast<TYPE>(row_extractor<PRIMITIVE>{}.extract(value)); \
         } \
     }; \
     inline TYPE operator|(TYPE a, TYPE b) \

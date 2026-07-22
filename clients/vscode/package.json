@@ -11,7 +11,7 @@
     },
     "license": "LGPL-3.0-only",
     "engines": {
-        "vscode": "^1.75.0"
+        "vscode": "^1.125.0"
     },
     "categories": [
         "Programming Languages",
@@ -133,19 +133,17 @@
     "extensionDependencies": [],
     "scripts": {
         "compile": "tsc -b",
-        "watch": "tsc -b -w",
-        "test": "mocha --require ts-node/register --timeout 3600000 test/**/*.test.ts"
+        "watch": "tsc -b -w"
     },
     "devDependencies": {
-        "@types/glob": "^8.1.0",
-        "@types/node": "^20.6.2",
-        "@types/vscode": "^1.43.0",
-        "typescript": "^5.2.2"
+        "@types/node": "^26.1.1",
+        "@types/vscode": "^1.125.0",
+        "@vscode/vsce": "^3.9.2",
+        "typescript": "^7.0.2",
+        "yarn": "^1.22.22"
     },
     "dependencies": {
-        "fast-glob": "^3.2.4",
-        "vscode-languageclient": "^8.1.0",
-        "vscode-languageserver-protocol": "^3.17.3",
-        "yarn": "^1.22.19"
+        "fast-glob": "^3.3.3",
+        "vscode-languageclient": "^10.1.0"
     }
 }

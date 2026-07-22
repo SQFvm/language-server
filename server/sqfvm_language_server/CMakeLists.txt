@@ -1,7 +1,7 @@
 ﻿# CMakeList.txt : CMake project for sqf-vm-language-server, include source and define
 # project specific logic here.
 #
-cmake_minimum_required(VERSION 3.8)
+cmake_minimum_required(VERSION 3.16)
 
 # Add source to this project's executable.
 add_executable(sqfvm_language_server
@@ -55,8 +55,11 @@ add_executable(sqfvm_language_server
         analysis/config_ast/visitors/general_visitor.cpp
 )
 
-# Set C++ Version
-target_compile_features(sqfvm_language_server PUBLIC cxx_std_17)
+set_target_properties(sqfvm_language_server PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
 
 # Add local git revision header
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake/")
