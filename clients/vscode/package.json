@@ -15,14 +15,15 @@
     },
     "categories": [
         "Programming Languages",
-        "Linters"
+        "Linters",
+        "Debuggers"
     ],
     "activationEvents-docs": "https://code.visualstudio.com/api/references/activation-events#onFileSystem",
     "activationEvents": [
         "onLanguage:sqf",
         "onLanguage:sqc",
-        "onLanguage:cpp",
-        "onLanguage:ext",
+        "onLanguage:cppext",
+        "onDebug:sqfvm",
         "onCommand:sqfVmLanguageServer.openFilePath",
         "onCommand:sqfVmLanguageServer.openRpt",
         "onCommand:sqfVmLanguageServer.alignEquals",
@@ -31,6 +32,149 @@
     ],
     "main": "./out/src/extension",
     "contributes": {
+        "breakpoints": [
+            {
+                "language": "sqf"
+            }
+        ],
+        "debuggers": [
+            {
+                "type": "sqfvm",
+                "label": "SQF-VM",
+                "languages": [
+                    "sqf"
+                ],
+                "windows": {
+                    "program": "./bin/windows-x64/sqfvm_debug_adapter.exe"
+                },
+                "linux": {
+                    "program": "./bin/linux/sqfvm_debug_adapter"
+                },
+                "configurationAttributes": {
+                    "launch": {
+                        "oneOf": [
+                            {
+                                "required": [
+                                    "program"
+                                ],
+                                "not": {
+                                    "anyOf": [
+                                        {
+                                            "required": [
+                                                "config"
+                                            ]
+                                        },
+                                        {
+                                            "required": [
+                                                "function"
+                                            ]
+                                        }
+                                    ]
+                                }
+                            },
+                            {
+                                "required": [
+                                    "config",
+                                    "function"
+                                ],
+                                "not": {
+                                    "required": [
+                                        "program"
+                                    ]
+                                }
+                            }
+                        ],
+                        "properties": {
+                            "program": {
+                                "type": "string",
+                                "description": "Absolute path to the SQF file to run.",
+                                "default": "${file}"
+                            },
+                            "config": {
+                                "type": "string",
+                                "description": "Path to Description.ext or config.cpp containing CfgFunctions. Use with function."
+                            },
+                            "function": {
+                                "type": "string",
+                                "description": "Case-insensitive qualified CfgFunctions name, for example TAG_fnc_main. Use with config."
+                            },
+                            "cwd": {
+                                "type": "string",
+                                "description": "Mission or project root used for relative paths and automatic $PBOPREFIX$ mappings.",
+                                "default": "${workspaceFolder}"
+                            },
+                            "stopOnEntry": {
+                                "type": "boolean",
+                                "description": "Stop before executing the first SQF instruction.",
+                                "default": true
+                            },
+                            "noDebug": {
+                                "type": "boolean",
+                                "description": "Run without honoring breakpoints.",
+                                "default": false
+                            },
+                            "pathMappings": {
+                                "type": "array",
+                                "description": "Additional physical-to-virtual SQF-VM path mappings.",
+                                "items": {
+                                    "type": "object",
+                                    "required": [
+                                        "physical",
+                                        "virtual"
+                                    ],
+                                    "properties": {
+                                        "physical": {
+                                            "type": "string"
+                                        },
+                                        "virtual": {
+                                            "type": "string"
+                                        }
+                                    }
+                                },
+                                "default": []
+                            }
+                        }
+                    }
+                },
+                "initialConfigurations": [
+                    {
+                        "type": "sqfvm",
+                        "request": "launch",
+                        "name": "SQF-VM: Launch current file",
+                        "program": "${file}",
+                        "cwd": "${workspaceFolder}",
+                        "stopOnEntry": true
+                    }
+                ],
+                "configurationSnippets": [
+                    {
+                        "label": "SQF-VM: Launch SQF file",
+                        "description": "Launch an SQF file in SQF-VM with debugger support.",
+                        "body": {
+                            "type": "sqfvm",
+                            "request": "launch",
+                            "name": "${1:SQF-VM: Launch}",
+                            "program": "^\"${file}\"",
+                            "cwd": "^\"${workspaceFolder}\"",
+                            "stopOnEntry": true
+                        }
+                    },
+                    {
+                        "label": "SQF-VM: Launch CfgFunctions entry",
+                        "description": "Resolve and launch a function declared in Description.ext or config.cpp.",
+                        "body": {
+                            "type": "sqfvm",
+                            "request": "launch",
+                            "name": "${1:SQF-VM: Launch function}",
+                            "config": "^\"${2:${workspaceFolder}/description.ext}\"",
+                            "function": "${3:TAG_fnc_main}",
+                            "cwd": "^\"${workspaceFolder}\"",
+                            "stopOnEntry": true
+                        }
+                    }
+                ]
+            }
+        ],
         "menus": {
             "editor/context": [
                 {

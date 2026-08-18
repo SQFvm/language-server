@@ -113,6 +113,11 @@ namespace lsp {
             return {};
         }
 
+        virtual std::optional<std::vector<lsp::data::location>> on_textDocument_definition(
+                const lsp::data::definition_params &params) {
+            return {};
+        }
+
         virtual void on_workspace_didChangeConfiguration(
                 const lsp::data::did_change_configuration_params &params) {
         }

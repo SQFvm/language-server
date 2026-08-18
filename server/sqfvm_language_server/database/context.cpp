@@ -67,7 +67,7 @@ namespace {
             sstream << "The database operation:\n";
             operation(sstream);
             sstream << "\n failed with '" << e.what() << "'.";
-            log(e.what());
+            log(sstream.str());
             return static_cast<context::operations::success_t>(false);
         }
     }
@@ -84,8 +84,8 @@ namespace {
             sstream << "The database operation:\n";
             operation(sstream);
             sstream << "\n failed with '" << e.what() << "'.";
-            log(e.what());
-            return std::make_pair(static_cast<context::operations::success_t>(false), fnc());
+            log(sstream.str());
+            return std::make_pair(static_cast<context::operations::success_t>(false), T{});
         }
     }
 
@@ -101,7 +101,7 @@ namespace {
                 {"path",         t.path},
                 {"is_outdated",  t.is_outdated},
                 {"is_deleted",   t.is_deleted},
-                {"is_deleted",   t.is_ignored},
+                {"is_ignored",   t.is_ignored},
                 {"last_changed", t.last_changed},
         };
     }
@@ -112,7 +112,9 @@ namespace {
                 {"id_pk",          t.id_pk},
                 {"variable_name",  t.variable_name},
                 {"scope",          t.scope},
-                {"opt_file_fk",    t.opt_file_fk.has_value() ? nlohmann::json(nullptr) : nlohmann::json(t.opt_file_fk.value())}
+                {"opt_file_fk",    t.opt_file_fk.has_value()
+                                    ? nlohmann::json(*t.opt_file_fk)
+                                    : nlohmann::json(nullptr)}
         };
     }
     template<>

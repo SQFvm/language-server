@@ -49,6 +49,7 @@ add_executable(sqfvm_language_server
         lsp/lspserver.cpp
         database/tables/t_file_include.h
         analysis/config_ast/visitors/general_visitor.cpp
+        arma/cfg_functions.hpp
 )
 
 set_target_properties(sqfvm_language_server PROPERTIES
@@ -75,7 +76,7 @@ if(CMAKE_COMPILER_IS_GNUCC)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fpermissive")
 endif()
 
-target_link_libraries(sqfvm_language_server PRIVATE slibsqfvm)
+target_link_libraries(sqfvm_language_server PRIVATE slibsqfvm sqfvm_arma_config)
 target_link_libraries(sqfvm_language_server PRIVATE nlohmann_json::nlohmann_json)
 target_link_libraries(sqfvm_language_server PRIVATE unofficial::sqlite3::sqlite3)
 target_link_libraries(sqfvm_language_server PRIVATE sqlite_orm::sqlite_orm)
@@ -89,4 +90,33 @@ if(BUILD_TESTING)
     )
     target_link_libraries(sqfvm_jsonrpc_tests PRIVATE nlohmann_json::nlohmann_json)
     add_test(NAME sqfvm_jsonrpc_tests COMMAND sqfvm_jsonrpc_tests)
+
+    add_executable(sqfvm_cfg_functions_tests
+            tests/cfg_functions_tests.cpp
+            arma/cfg_functions.hpp
+    )
+    set_target_properties(sqfvm_cfg_functions_tests PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(sqfvm_cfg_functions_tests PRIVATE sqfvm_arma_config)
+    add_test(NAME sqfvm_cfg_functions_tests COMMAND sqfvm_cfg_functions_tests)
+
+    add_executable(sqfvm_database_case_tests
+            tests/database_case_tests.cpp
+            database/context.cpp
+    )
+    set_target_properties(sqfvm_database_case_tests PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+    )
+    target_link_libraries(sqfvm_database_case_tests PRIVATE
+            nlohmann_json::nlohmann_json
+            unofficial::sqlite3::sqlite3
+            sqlite_orm::sqlite_orm
+            slibsqfvm
+    )
+    add_test(NAME sqfvm_database_case_tests COMMAND sqfvm_database_case_tests)
 endif()

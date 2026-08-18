@@ -1,0 +1,14 @@
+class CfgFunctions
+{
+    class TST
+    {
+        class General
+        {
+#include "hello.inc"
+            class invalidExtension
+            {
+                ext = ".txt";
+            };
+        };
+    };
+};

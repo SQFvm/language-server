@@ -5,6 +5,7 @@
 #include "lsp/server.hpp"
 #include "git_sha1.h"
 #include "analysis/analyzer.hpp"
+#include "analysis_scheduler.hpp"
 #include "runtime/runtime.h"
 #include "database/context.hpp"
 #include <filesystem>
@@ -12,6 +13,9 @@
 #include <memory>
 #include <sstream>
 #include <functional>
+#include <mutex>
+#include <optional>
+#include <unordered_map>
 
 namespace sqfvm::language_server {
     class language_server : public ::lsp::server {
@@ -21,9 +25,20 @@ namespace sqfvm::language_server {
         analysis::analyzer_factory m_analyzer_factory;
         std::shared_ptr<database::context> m_context;
         std::unordered_map<::lsp::data::document_uri, ::lsp::data::integer> m_versions;
+        struct document_overlay {
+            std::filesystem::path path;
+            std::string text;
+            std::optional<::lsp::data::integer> version;
+            analysis_scheduler::generation_t generation{};
+            analysis_scheduler::generation_t applied_generation{};
+            bool is_open{true};
+        };
+        std::unordered_map<::lsp::data::document_uri, document_overlay> m_document_overlays;
+        mutable std::mutex m_document_mutex;
         sqfvm_factory m_sqfvm_factory;
         std::vector<std::filesystem::path> m_ignored_paths;
         std::mutex m_analyze_mutex;
+        analysis_scheduler m_analysis_scheduler;
 
         database::context::operations::errlogfnc_t context_err_log() {
             return [this](const std::string &message) {
@@ -48,11 +63,36 @@ namespace sqfvm::language_server {
 
         void mark_related_files_as_outdated(const sqfvm::language_server::database::tables::t_file &file);
 
-        void analyse_file(const database::tables::t_file &file);
+        bool analyse_file(
+                const database::tables::t_file &file,
+                std::optional<analysis_scheduler::generation_t> generation = std::nullopt);
 
-        void publish_diagnostics(const database::tables::t_file &file, bool publish_sub_files = true);
+        void publish_diagnostics(
+                const database::tables::t_file &file,
+                bool publish_sub_files = true,
+                std::optional<analysis_scheduler::generation_t> generation = std::nullopt);
 
-        void analyze_outdated_files();
+        void analyze_outdated_files(
+                std::optional<analysis_scheduler::generation_t> generation = std::nullopt);
+
+        void run_scheduled_analysis(analysis_scheduler::generation_t generation) noexcept;
+
+        void schedule_analysis();
+
+        void queue_document_analysis(
+                const ::lsp::data::document_uri &uri,
+                const std::filesystem::path &path,
+                std::string text,
+                std::optional<::lsp::data::integer> version,
+                bool is_open);
+
+        [[nodiscard]] std::optional<std::string> open_document_text(const std::filesystem::path &path) const;
+
+        [[nodiscard]] std::optional<::lsp::data::integer>
+        open_document_version(const ::lsp::data::document_uri &uri) const;
+
+        [[nodiscard]] bool analysis_is_current(
+                const std::optional<analysis_scheduler::generation_t> &generation) const;
 
         void push_file_history(
                 const ::sqfvm::language_server::database::tables::t_file &file,
@@ -80,7 +120,7 @@ namespace sqfvm::language_server {
     protected:
         ::lsp::data::initialize_result on_initialize(const ::lsp::data::initialize_params &params) override;
 
-        void on_shutdown() override {}
+        void on_shutdown() override;
 
         void after_initialize(const ::lsp::data::initialize_params &params) override;
 
@@ -102,6 +142,9 @@ namespace sqfvm::language_server {
         std::optional<std::vector<lsp::data::location>>
         on_textDocument_references(const lsp::data::references_params &params) override;
 
+        std::optional<std::vector<lsp::data::location>>
+        on_textDocument_definition(const lsp::data::definition_params &params) override;
+
 
         std::optional<std::vector<::lsp::data::folding_range>>
         on_textDocument_foldingRange(const ::lsp::data::folding_range_params &params) override;
@@ -120,6 +163,7 @@ namespace sqfvm::language_server {
     public:
         language_server();
         language_server(jsonrpc&& rpc);
+        ~language_server();
 
         void ensure_git_ignore_file_exists();
 

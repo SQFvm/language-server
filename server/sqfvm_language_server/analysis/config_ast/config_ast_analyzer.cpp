@@ -6,6 +6,8 @@
 
 #include "ast_visitor.hpp"
 #include "visitors/general_visitor.hpp"
+#include <algorithm>
+#include <iterator>
 #include <utility>
 #include <unordered_map>
 #include <fileio/default.h>
@@ -51,6 +53,121 @@ void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::commit()
         for (auto &visitor: m_visitors) {
             visitor->analyze(*this, m_context);
         }
+
+#pragma region Variables
+        for (auto visitor_it = m_visitors.begin(); visitor_it != m_visitors.end(); ++visitor_it) {
+            auto &visitor = *visitor_it;
+            const auto visitor_index = static_cast<size_t>(visitor_it - m_visitors.begin());
+            for (const auto &visitor_variable: visitor->m_variables) {
+                const auto visitor_pair = visitor_id_pair{
+                        .visitor_index = visitor_index,
+                        .id = visitor_variable.id_pk,
+                };
+                auto existing = storage.get_all<database::tables::t_variable>(
+                        where(c(&database::tables::t_variable::scope) == visitor_variable.scope
+                              and (c(&database::tables::t_variable::variable_name)
+                                   == visitor_variable.variable_name).collate_nocase()));
+                if (!existing.empty()) {
+                    // A use may have created this global before Description.ext
+                    // was analyzed. Keep that row (and its references), but use
+                    // the declaration's spelling as the canonical display name.
+                    auto canonical = existing.front();
+                    if (canonical.variable_name != visitor_variable.variable_name) {
+                        canonical.variable_name = visitor_variable.variable_name;
+                        storage.update(canonical);
+                    }
+                    // Repair databases produced before variable_name used NOCASE:
+                    // two rows may differ only by spelling. References are stable
+                    // by id, so merge them into the declaration-cased row.
+                    for (auto duplicate = std::next(existing.begin()); duplicate != existing.end(); ++duplicate) {
+                        for (auto reference: storage.get_all<database::tables::t_reference>(
+                                where(c(&database::tables::t_reference::variable_fk) == duplicate->id_pk))) {
+                            reference.variable_fk = canonical.id_pk;
+                            storage.update(reference);
+                        }
+                        storage.remove<database::tables::t_variable>(duplicate->id_pk);
+                    }
+                    variable_map[visitor_pair] = canonical.id_pk;
+                    // A caller may have been analyzed before its CfgFunctions
+                    // declaration existed. Reanalyze uses so stale "not assigned"
+                    // diagnostics are dropped now that the declaration is known.
+                    for (const auto &reference: storage.get_all<database::tables::t_reference>(
+                            where(c(&database::tables::t_reference::variable_fk) == canonical.id_pk
+                                  and c(&database::tables::t_reference::is_declaration) == false
+                                  and c(&database::tables::t_reference::file_fk) != m_file.id_pk))) {
+                        auto referencing_file = storage.get_optional<database::tables::t_file>(
+                                reference.source_file_fk);
+                        if (referencing_file.has_value() && !referencing_file->is_deleted) {
+                            referencing_file->is_outdated = true;
+                            storage.update(*referencing_file);
+                        }
+                    }
+                    continue;
+                }
+                auto copy = visitor_variable;
+                copy.id_pk = 0;
+                variable_map[visitor_pair] = storage.insert(copy);
+            }
+        }
+#pragma endregion
+#pragma region References
+        std::vector<uint64_t> previously_declared_variables;
+        for (const auto &reference: storage.get_all<database::tables::t_reference>(
+                where(c(&database::tables::t_reference::source_file_fk) == m_file.id_pk
+                      and c(&database::tables::t_reference::is_declaration) == true))) {
+            previously_declared_variables.push_back(reference.variable_fk);
+        }
+        storage.remove_all<database::tables::t_reference>(
+                where(c(&database::tables::t_reference::source_file_fk) == m_file.id_pk));
+        for (auto visitor_it = m_visitors.begin(); visitor_it != m_visitors.end(); ++visitor_it) {
+            auto &visitor = *visitor_it;
+            const auto visitor_index = static_cast<size_t>(visitor_it - m_visitors.begin());
+            for (const auto &visitor_reference: visitor->m_references) {
+                const auto visitor_pair = visitor_id_pair{
+                        .visitor_index = visitor_index,
+                        .id = visitor_reference.variable_fk,
+                };
+                const auto mapped = variable_map.find(visitor_pair);
+                if (mapped == variable_map.end())
+                    throw std::runtime_error("CfgFunctions reference has no matching variable");
+                auto copy = visitor_reference;
+                copy.id_pk = 0;
+                copy.source_file_fk = m_file.id_pk;
+                copy.variable_fk = mapped->second;
+                storage.insert(copy);
+            }
+        }
+        std::sort(previously_declared_variables.begin(), previously_declared_variables.end());
+        previously_declared_variables.erase(
+                std::unique(previously_declared_variables.begin(), previously_declared_variables.end()),
+                previously_declared_variables.end());
+        for (const auto variable_id: previously_declared_variables) {
+            const auto remaining_declarations = storage.get_all<database::tables::t_reference>(
+                    where(c(&database::tables::t_reference::variable_fk) == variable_id
+                          and c(&database::tables::t_reference::is_declaration) == true),
+                    limit(1));
+            if (!remaining_declarations.empty())
+                continue;
+
+            // No config owns this global any longer. Invalidate callers before
+            // dropping their references; their next analysis recreates an ordinary
+            // unresolved global and emits the appropriate SQF diagnostic.
+            for (const auto &reference: storage.get_all<database::tables::t_reference>(
+                    where(c(&database::tables::t_reference::variable_fk) == variable_id))) {
+                auto referencing_file = storage.get_optional<database::tables::t_file>(
+                        reference.source_file_fk);
+                if (referencing_file.has_value() && !referencing_file->is_deleted) {
+                    referencing_file->is_outdated = true;
+                    storage.update(*referencing_file);
+                }
+            }
+            storage.remove_all<database::tables::t_reference>(
+                    where(c(&database::tables::t_reference::variable_fk) == variable_id));
+            const auto variable = storage.get_optional<database::tables::t_variable>(variable_id);
+            if (variable.has_value() && !variable->opt_file_fk.has_value())
+                storage.remove<database::tables::t_variable>(variable_id);
+        }
+#pragma endregion
 
 #pragma region Code Actions
         // Remove old code actions
@@ -207,15 +324,11 @@ void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::analyze(
     for (auto &visitor: m_visitors) {
         visitor->start(*this);
     }
-    auto parser = sqf::parser::config::parser(runtime.get_logger());
-    auto tokenizer = sqf::parser::config::tokenizer(m_preprocessed_text.begin(), m_preprocessed_text.end(), m_file.path);
-    // sqf::parser::config::bison::astnode root;
-    // auto success = parser.get_tree(runtime, tokenizer, &root);
-    // if (!success) {
-    //     return;
-    // }
-    // recurse(root);
-    parser.parse(runtime.confighost(), m_preprocessed_text, {m_file.path, {}, {}});
+    m_cfg_functions_catalog = arma::parse_cfg_functions(
+            runtime.get_logger(),
+            m_preprocessed_text,
+            m_file.path,
+            arma::config_source_kind_from_path(m_file.path));
     for (auto &visitor: m_visitors) {
         visitor->end(*this);
     }

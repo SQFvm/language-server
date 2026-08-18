@@ -64,7 +64,7 @@ namespace sqfvm::language_server::analysis::sqf_ast::visitors {
 
         void analyze(
                 sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &sqf_ast_analyzer,
-                const database::context &context
+                database::context &context
         ) override;
     };
 }

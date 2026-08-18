@@ -21,7 +21,10 @@ namespace sqfvm::language_server::database {
     namespace internal {
         struct t_db_generation {
             static constexpr const char *table_name = "tDbGeneration";
-            static const int expected_generation = 11;
+            // Generation 12 rebuilds legacy caches that could contain separate
+            // rows (and split references) for identifiers differing only by case.
+            // Adding a NOCASE index alone cannot safely merge that historical data.
+            static const int expected_generation = 12;
             int id_pk;
             int generation;
         };
@@ -32,6 +35,31 @@ namespace sqfvm::language_server::database {
             using namespace sqlite_orm;
             auto storage = make_storage(
                     path,
+                    // sqlite_orm synchronizes db_objects in reverse tuple order. Keep
+                    // indexes before tables so fresh databases create target tables first.
+                    make_index("idx_tFile_path", &t_file::path),
+                    make_index("idx_tFile_outdated_deleted", &t_file::is_outdated, &t_file::is_deleted),
+                    make_index("idx_tFileHistory_file_time", &t_file_history::file_fk,
+                               &t_file_history::time_stamp_created),
+                    make_index("idx_tFileHistory_external", &t_file_history::is_external),
+                    make_index("idx_tFileInclude_included", &t_file_include::file_included_fk),
+                    make_index("idx_tFileInclude_included_in", &t_file_include::file_included_in_fk),
+                    make_index("idx_tFileInclude_source", &t_file_include::source_file_fk),
+                    make_index("idx_tReference_file_line", &t_reference::file_fk, &t_reference::line),
+                    make_index("idx_tReference_variable", &t_reference::variable_fk),
+                    make_index("idx_tReference_source_file", &t_reference::source_file_fk),
+                    make_index("idx_tVariable_file_scope", &t_variable::opt_file_fk, &t_variable::scope),
+                    // Keep NOCASE explicit on the index as well: sqlite_orm's
+                    // schema introspection cannot observe a legacy column's
+                    // collation, so this also upgrades existing databases.
+                    make_index("idx_tVariable_scope_name",
+                               &t_variable::scope,
+                               indexed_column(&t_variable::variable_name).collate("NOCASE")),
+                    make_index("idx_tDiagnostic_file", &t_diagnostic::file_fk),
+                    make_index("idx_tDiagnostic_source_file", &t_diagnostic::source_file_fk),
+                    make_index("idx_tHover_file", &t_hover::file_fk),
+                    make_index("idx_tCodeAction_file", &t_code_action::file_fk),
+                    make_index("idx_tCodeActionChange_action", &t_code_action_change::code_action_fk),
                     make_table(t_db_generation::table_name,
                                make_column("id_pk", &t_db_generation::id_pk, primary_key().autoincrement()),
                                make_column("generation", &t_db_generation::generation)),
@@ -101,7 +129,10 @@ namespace sqfvm::language_server::database {
                                foreign_key(&t_reference::variable_fk).references(&t_variable::id_pk)),
                     make_table(t_variable::table_name,
                                make_column("id_pk", &t_variable::id_pk, primary_key().autoincrement()),
-                               make_column("variable_name", &t_variable::variable_name),
+                               // SQF identifiers are case-insensitive. Encoding that
+                               // in the schema keeps all symbol lookups consistent and
+                               // allows the composite scope/name index to be used.
+                               make_column("variable_name", &t_variable::variable_name, collate_nocase()),
                                make_column("scope", &t_variable::scope),
                                make_column("opt_file_fk", &t_variable::opt_file_fk),
                                foreign_key(&t_variable::opt_file_fk).references(&t_file::id_pk)),
@@ -119,24 +150,7 @@ namespace sqfvm::language_server::database {
                                make_column("length", &t_diagnostic::length),
                                 make_column("is_suppressed", &t_diagnostic::is_suppressed),
                                 foreign_key(&t_diagnostic::source_file_fk).references(&t_file::id_pk),
-                                foreign_key(&t_diagnostic::file_fk).references(&t_file::id_pk)),
-                     make_index("idx_tFile_path", &t_file::path),
-                     make_index("idx_tFile_outdated_deleted", &t_file::is_outdated, &t_file::is_deleted),
-                     make_index("idx_tFileHistory_file_time", &t_file_history::file_fk,
-                                &t_file_history::time_stamp_created),
-                     make_index("idx_tFileHistory_external", &t_file_history::is_external),
-                     make_index("idx_tFileInclude_included", &t_file_include::file_included_fk),
-                     make_index("idx_tFileInclude_included_in", &t_file_include::file_included_in_fk),
-                     make_index("idx_tFileInclude_source", &t_file_include::source_file_fk),
-                     make_index("idx_tReference_file_line", &t_reference::file_fk, &t_reference::line),
-                     make_index("idx_tReference_variable", &t_reference::variable_fk),
-                     make_index("idx_tReference_source_file", &t_reference::source_file_fk),
-                     make_index("idx_tVariable_file_scope", &t_variable::opt_file_fk, &t_variable::scope),
-                     make_index("idx_tDiagnostic_file", &t_diagnostic::file_fk),
-                     make_index("idx_tDiagnostic_source_file", &t_diagnostic::source_file_fk),
-                     make_index("idx_tHover_file", &t_hover::file_fk),
-                     make_index("idx_tCodeAction_file", &t_code_action::file_fk),
-                     make_index("idx_tCodeActionChange_action", &t_code_action_change::code_action_fk));
+                                foreign_key(&t_diagnostic::file_fk).references(&t_file::id_pk)));
             return storage;
         }
     }
@@ -162,12 +176,11 @@ namespace sqfvm::language_server::database {
                 return;
             }
             if (generation->generation != internal::t_db_generation::expected_generation) {
-                m_storage.remove_all<internal::t_db_generation>();
+                db_clear();
                 m_storage.insert(internal::t_db_generation{
                         .id_pk = 1,
                         .generation = internal::t_db_generation::expected_generation
                 });
-                db_clear();
             }
         }
 

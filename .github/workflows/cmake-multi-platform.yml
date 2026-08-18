@@ -155,6 +155,7 @@ jobs:
           if-no-files-found: error
           path: |
             ./build/sqfvm_language_server/sqfvm_language_server
+            ./build/sqfvm_language_server/sqfvm_debug_adapter
 
   deploy:
     needs: build
@@ -165,6 +166,11 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           path: ./clients/vscode/bin/
+      - name: Restore Linux executable permissions
+        run: |
+          if [ -f ./clients/vscode/bin/linux/sqfvm_language_server ]; then
+            chmod +x ./clients/vscode/bin/linux/sqfvm_language_server ./clients/vscode/bin/linux/sqfvm_debug_adapter
+          fi
       - uses: actions/setup-node@v7
         with:
           node-version: 24

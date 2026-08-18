@@ -8,6 +8,7 @@
 #include "../slspp_context.hpp"
 #include "../sqfvm_analyzer.hpp"
 #include "../../sqfvm_factory.hpp"
+#include "../../arma/cfg_functions.hpp"
 #include <string_view>
 #include <utility>
 
@@ -55,6 +56,7 @@ namespace sqfvm::language_server::analysis::config_ast {
         std::vector<ast_visitor *> m_visitors;
         std::vector<const ::sqf::parser::config::bison::astnode *> m_descend_ast_nodes;
         std::filesystem::path m_ls_path;
+        std::optional<arma::cfg_functions_catalog> m_cfg_functions_catalog;
 
         void recurse(const sqf::parser::config::bison::astnode &parent);
 

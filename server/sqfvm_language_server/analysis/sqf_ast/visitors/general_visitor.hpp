@@ -4,7 +4,6 @@
 #include "../ast_visitor.hpp"
 #include "../../../database/tables/t_reference.h"
 #include "../../../database/tables/t_variable.h"
-#include "../../../database/tables/t_variable.h"
 #include <vector>
 #include <string>
 #include <string_view>
@@ -109,6 +108,12 @@ namespace sqfvm::language_server::analysis::sqf_ast::visitors {
                 const ::sqf::parser::sqf::bison::astnode &node,
                 const std::vector<const ::sqf::parser::sqf::bison::astnode *> &parent_nodes);
 
+        void add_variable_case_quick_fix(
+                sqf_ast_analyzer &a,
+                const database::tables::t_variable &variable,
+                const database::tables::t_reference &reference,
+                std::string_view reference_content);
+
         uint64_t file_id_of(
                 sqf_ast_analyzer &a,
                 const sqf::parser::sqf::bison::astnode &node);
@@ -135,7 +140,7 @@ namespace sqfvm::language_server::analysis::sqf_ast::visitors {
 
         void analyze(
                 sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &sqf_ast_analyzer,
-                const database::context &context) override;
+                database::context &context) override;
     };
 }
 #endif // SQFVM_LANGUAGE_SERVER_ANALYSIS_SQF_AST_VISITORS_VARIABLES_VISITOR_HPP

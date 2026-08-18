@@ -22,6 +22,36 @@ const languageServerPaths = [
     : "./bin/linux/sqfvm_language_server"
 ]
 
+function debugAdapterPaths(): string[] {
+    return [
+        "../../server/cmake-build-debug/sqfvm_debug_adapter/sqfvm_debug_adapter.exe",
+        process.platform === "win32"
+            ? process.arch === "x64"
+                ? "./bin/windows-x64/sqfvm_debug_adapter.exe"
+                : "./bin/windows-x86/sqfvm_debug_adapter.exe"
+            : "./bin/linux/sqfvm_debug_adapter",
+    ];
+}
+
+class SqfVmDebugAdapterDescriptorFactory implements vscode.DebugAdapterDescriptorFactory {
+    constructor(private readonly context: vscode.ExtensionContext) {}
+
+    async createDebugAdapterDescriptor(): Promise<vscode.DebugAdapterDescriptor> {
+        for (const candidate of debugAdapterPaths()) {
+            const executable = this.context.asAbsolutePath(candidate);
+            try {
+                await fs.promises.access(executable, fs.constants.X_OK);
+                return new vscode.DebugAdapterExecutable(executable, [], {
+                    cwd: path.dirname(executable),
+                });
+            } catch {
+                // Try the next development or packaged location.
+            }
+        }
+        throw new URIError("Cannot find the SQF-VM debug adapter executable for this platform.");
+    }
+}
+
 let client: languageClient.LanguageClient | undefined;
 
 async function activateLanguageServer(context: vscode.ExtensionContext) {
@@ -76,6 +106,8 @@ async function activateLanguageServer(context: vscode.ExtensionContext) {
 // your extension is activated the very first time the command is executed
 export async function activate(context: vscode.ExtensionContext) {
     console.log("Activating SQF-VM Language Server extension...");
+    context.subscriptions.push(vscode.debug.registerDebugAdapterDescriptorFactory(
+        "sqfvm", new SqfVmDebugAdapterDescriptorFactory(context)));
     await activateLanguageServer(context);
     console.log("SQF-VM Language Server extension is now activated.");
 

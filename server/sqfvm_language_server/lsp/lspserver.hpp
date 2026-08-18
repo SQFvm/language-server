@@ -249,7 +249,7 @@ namespace lsp::data {
 
         t = trace_mode::off;
         std::string actual = node;
-        if (actual == "message") {
+        if (actual == "messages" || actual == "message") {
             t = trace_mode::message;
             return;
         }
@@ -415,7 +415,7 @@ namespace lsp::data {
             case trace_mode::off:
                 return "off";
             case trace_mode::message:
-                return "message";
+                return "messages";
             case trace_mode::verbose:
                 return "verbose";
             default:
@@ -2877,17 +2877,20 @@ namespace lsp::data {
     struct initialize_params {
         struct client_info {
             std::string name;
-            std::string version;
+            std::optional<std::string> version;
 
             static client_info from_json(const nlohmann::json &node) {
-                return {
-                        node["name"], node["version"]};
+                client_info result;
+                data::from_json(node, "name", result.name);
+                data::from_json(node, "version", result.version);
+                return result;
             }
 
             nlohmann::json to_json() const {
-                return {
-                        {"name",    name},
-                        {"version", version}};
+                nlohmann::json json;
+                data::set_json(json, "name", name);
+                data::set_json(json, "version", version);
+                return json;
             }
         };
 
@@ -4218,7 +4221,7 @@ namespace lsp::data {
 
                 @since 3.15.0
             */
-        client_info clientInfo;
+        std::optional<client_info> clientInfo;
         /*
                 The rootPath of the workspace. Is null
                 if no folder is open.
@@ -4243,7 +4246,7 @@ namespace lsp::data {
         /*
                 The initial trace setting. If omitted trace is disabled ('off').
             */
-        trace_mode trace;
+        trace_mode trace{trace_mode::off};
         /**
                 The workspace folders configured in the client when the server starts.
                 This property is only available if the client supports workspace folders.
@@ -4264,7 +4267,8 @@ namespace lsp::data {
                                         ? node["initializationOptions"]
                                         : nlohmann::json(nullptr);
             data::from_json(node, "capabilities", res.capabilities);
-            data::from_json(node, "trace", res.trace);
+            if (node.contains("trace") && !node["trace"].is_null())
+                data::from_json(node, "trace", res.trace);
             data::from_json(node, "workspaceFolders", res.workspace_folders);
             return res;
         }
@@ -4560,6 +4564,9 @@ namespace lsp::data {
 
         [[nodiscard]] nlohmann::json to_json() const;
     };
+
+    // Definition requests use the same TextDocumentPositionParams shape.
+    using definition_params = hover_params;
 
     struct completion_params {
         struct completion_context {

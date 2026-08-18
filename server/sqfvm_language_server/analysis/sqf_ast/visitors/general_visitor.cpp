@@ -2,6 +2,9 @@
 #include "../sqf_ast_analyzer.hpp"
 
 #include <algorithm>
+#include <cctype>
+#include <filesystem>
+#include <unordered_set>
 
 #define LINE_OFFSET -1
 
@@ -733,9 +736,14 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                 right_bracket,
                 false));
 
-        if (!is_offset_in_macro(a, left_bracket->token.offset) && !is_offset_in_macro(a, right_bracket.token.offset)) {
+        if (file_id_of(a, *left_bracket) == file_of(a).id_pk
+            && file_id_of(a, right_bracket) == file_of(a).id_pk
+            && !is_offset_in_macro(a, left_bracket->token.offset)
+            && !is_offset_in_macro(a, right_bracket.token.offset)
+            && !decode_preprocessed_offset(a, left_bracket->token.offset).has_value()
+            && !decode_preprocessed_offset(a, right_bracket.token.offset).has_value()) {
             code_action_tuple action{};
-            action.code_action.kind = database::tables::t_code_action::generic;
+            action.code_action.kind = database::tables::t_code_action::quick_fix;
             action.code_action.identifier = "VV-008";
             action.code_action.text = "Remove needless brackets";
             auto left_bracked_decoded = decode_preprocessed_offset(a, left_bracket->token.offset);
@@ -892,9 +900,14 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                 right_bracket,
                 false));
 
-        if (!is_offset_in_macro(a, left_bracket->token.offset) && !is_offset_in_macro(a, right_bracket.token.offset)) {
+        if (file_id_of(a, *left_bracket) == file_of(a).id_pk
+            && file_id_of(a, right_bracket) == file_of(a).id_pk
+            && !is_offset_in_macro(a, left_bracket->token.offset)
+            && !is_offset_in_macro(a, right_bracket.token.offset)
+            && !decode_preprocessed_offset(a, left_bracket->token.offset).has_value()
+            && !decode_preprocessed_offset(a, right_bracket.token.offset).has_value()) {
             code_action_tuple action{};
-            action.code_action.kind = database::tables::t_code_action::generic;
+            action.code_action.kind = database::tables::t_code_action::quick_fix;
             action.code_action.identifier = "VV-008";
             action.code_action.text = "Remove needless brackets";
             auto left_bracked_decoded = decode_preprocessed_offset(a, left_bracket->token.offset);
@@ -1170,6 +1183,45 @@ uint64_t sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::f
     return file.id_pk;
 }
 
+void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::add_variable_case_quick_fix(
+        sqf_ast_analyzer &a,
+        const t_variable &variable,
+        const t_reference &reference,
+        std::string_view reference_content) {
+    // Actions are currently replaced as a unit when their source file is analysed. Avoid
+    // attaching an action to an included file until that ownership is represented explicitly.
+    // Macro-expanded text is also not safe to edit because the token may originate in a macro body.
+    if (reference.file_fk != file_of(a).id_pk
+        || is_offset_in_macro(a, reference.offset)
+        // Until preprocessor offset pairs carry complete include provenance, even
+        // tokens after a length-changing macro cannot be mapped back safely.
+        || decode_preprocessed_offset(a, reference.offset).has_value())
+        return;
+
+    std::string replacement = variable.variable_name;
+    if (reference_content.size() >= 2
+        && (reference_content.front() == '"' || reference_content.front() == '\'')
+        && reference_content.back() == reference_content.front()) {
+        replacement.insert(replacement.begin(), reference_content.front());
+        replacement.push_back(reference_content.back());
+    }
+
+    code_action_tuple action{};
+    action.code_action.kind = t_code_action::quick_fix;
+    action.code_action.identifier = "VV-005";
+    action.code_action.text = "Use declared casing '" + variable.variable_name + "'";
+    action.changes.push_back({
+            .operation = t_code_action_change::file_change,
+            .path = file_of(a).path,
+            .start_line = reference.line == 0 ? 0 : reference.line + LINE_OFFSET,
+            .start_column = reference.column,
+            .end_line = reference.line == 0 ? 0 : reference.line + LINE_OFFSET,
+            .end_column = reference.column + reference.length,
+            .content = std::move(replacement),
+    });
+    m_code_actions.push_back(std::move(action));
+}
+
 std::string sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::push_scope(
         sqf_ast_analyzer &a,
         const ::sqf::parser::sqf::bison::astnode &node,
@@ -1366,9 +1418,43 @@ t_variable sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor:
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::analyze(
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &sqf_ast_analyzer,
-        const sqfvm::language_server::database::context &context) {
+        sqfvm::language_server::database::context &context) {
     using namespace sqlite_orm;
     auto file_id = file_of(sqf_ast_analyzer).id_pk;
+
+    // A CfgFunctions entry is an engine-provided assignment. Link visitor-local
+    // globals to the canonical database spelling before diagnostics are built,
+    // so mixed-case calls get VV-005 while valid calls do not get a false VV-004.
+    std::unordered_set<uint64_t> cfg_functions_variables;
+    for (auto &variable: m_variables) {
+        if (is_private_variable(variable))
+            continue;
+        const auto existing = context.storage().get_all<t_variable>(
+                where(c(&t_variable::scope) == variable.scope
+                      and (c(&t_variable::variable_name)
+                           == variable.variable_name).collate_nocase()),
+                limit(1));
+        if (existing.empty())
+            continue;
+
+        const auto visitor_variable_id = variable.id_pk;
+        for (const auto &declaration: context.storage().get_all<t_reference>(
+                where(c(&t_reference::variable_fk) == existing.front().id_pk
+                      and c(&t_reference::is_declaration) == true))) {
+            const auto source = context.storage().get_optional<t_file>(declaration.source_file_fk);
+            if (!source.has_value() || source->is_deleted)
+                continue;
+            auto extension = std::filesystem::path(source->path).extension().string();
+            std::transform(extension.begin(), extension.end(), extension.begin(), [](unsigned char value) {
+                return static_cast<char>(std::tolower(value));
+            });
+            if (extension == ".cpp" || extension == ".ext") {
+                variable.variable_name = existing.front().variable_name;
+                cfg_functions_variables.insert(visitor_variable_id);
+                break;
+            }
+        }
+    }
 
 #pragma region Find all variables which are only set once and never read
     for (auto &variable: m_variables) {
@@ -1423,7 +1509,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::analy
                             file_id,
                             variable,
                             *initial_reference));
-                } else {
+                } else if (!cfg_functions_variables.contains(variable.id_pk)) {
                     m_diagnostics.push_back(diag_global_variable_never_assigned_in_file_in_file_004(
                             file_id,
                             variable,
@@ -1455,6 +1541,11 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::analy
                         *find_res,
                         reference,
                         destringified));
+                add_variable_case_quick_fix(
+                        sqf_ast_analyzer,
+                        *find_res,
+                        reference,
+                        reference_content);
             }
         } else {
             // Compare variable name with variable name in reference
@@ -1464,6 +1555,11 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::analy
                         *find_res,
                         reference,
                         reference_content));
+                add_variable_case_quick_fix(
+                        sqf_ast_analyzer,
+                        *find_res,
+                        reference,
+                        reference_content);
             }
         }
     }

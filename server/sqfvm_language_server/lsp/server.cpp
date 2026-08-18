@@ -153,6 +153,19 @@ void lsp::server::register_methods() {
                 }
             });
     m_rpc.register_method(
+            "textDocument/definition", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+                try {
+                    auto params = data::definition_params::from_json(msg.params.value());
+                    auto res = on_textDocument_definition(params);
+                    rpc.send({msg.id, to_json(res)});
+                }
+                catch (const std::exception &e) {
+                    std::stringstream sstream;
+                    sstream << "rpc call 'textDocument/definition' failed with: '" << e.what() << "'.";
+                    window_logMessage(data::message_type::Log, sstream.str());
+                }
+            });
+    m_rpc.register_method(
             "textDocument/references", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::references_params::from_json(msg.params.value());

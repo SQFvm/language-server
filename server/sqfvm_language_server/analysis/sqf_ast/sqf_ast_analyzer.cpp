@@ -322,7 +322,8 @@ void sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer::commit_non_pri
     auto result = storage.get_all<database::tables::t_variable>(
             where((c(&database::tables::t_variable::scope) == visitor_variable.scope)
                   and
-                  (c(&database::tables::t_variable::variable_name) == visitor_variable.variable_name)));
+                  (c(&database::tables::t_variable::variable_name)
+                   == visitor_variable.variable_name).collate_nocase()));
     db_variable = result.empty() ? std::nullopt : std::optional(result[0]);
     if (db_variable.has_value()) {
         // Variable already exists

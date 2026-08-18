@@ -794,7 +794,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::init
                                     continue;
                                 }
                                 auto change = t_code_action_change{
-                                        .operation = t_code_action_change::file_change,
+                                        .operation = t_code_action_change::file_rename,
                                         .old_path = it_array->template data<1, d_string, std::string>(),
                                         .path = it_array->template data<2, d_string, std::string>(),
                                 };
@@ -835,6 +835,10 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::init
                                         .code_action = t_code_action{
                                                 .kind = code_action_kind,
                                                 .identifier = code_action_identifier,
+                                                // The current scripted CODEACTION shape has no separate
+                                                // title. Use its human-readable identifier rather than
+                                                // emitting an invalid empty LSP CodeAction title.
+                                                .text = code_action_identifier,
                                         },
                                         .changes = changes
                                 }
@@ -1060,7 +1064,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::end(
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::analyze(
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &sqf_ast_analyzer,
-        const sqfvm::language_server::database::context &context) {
+        sqfvm::language_server::database::context &context) {
     if (m_is_disabled || !m_analyze_script.has_value())
         return;
     ast_visitor::analyze(sqf_ast_analyzer, context);

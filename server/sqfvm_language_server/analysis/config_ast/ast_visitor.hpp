@@ -62,6 +62,11 @@ namespace sqfvm::language_server::analysis::config_ast {
             return a.scope_name();
         }
 
+        const std::optional<arma::cfg_functions_catalog> &cfg_functions_catalog_of(
+                config_ast_analyzer &a) const {
+            return a.m_cfg_functions_catalog;
+        }
+
         [[nodiscard]] bool is_private_variable(std::string_view name) const {
             return name.empty() ? false : name[0] == '_';
         }

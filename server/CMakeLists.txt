@@ -19,5 +19,20 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(SQFVM_ENABLE_SQC_SUPPORT TRUE)
 add_subdirectory("${PROJECT_SOURCE_DIR}/extern/runtime")
 
+# Arma-specific project model shared by the language server and debug adapter.
+# Keeping it independent avoids coupling either protocol executable to the other.
+add_library(sqfvm_arma_config STATIC
+        sqfvm_language_server/arma/cfg_functions.cpp
+        sqfvm_language_server/arma/cfg_functions.hpp
+)
+set_target_properties(sqfvm_arma_config PROPERTIES
+        CXX_STANDARD 20
+        CXX_STANDARD_REQUIRED ON
+        CXX_EXTENSIONS OFF
+)
+target_include_directories(sqfvm_arma_config PUBLIC "${PROJECT_SOURCE_DIR}")
+target_link_libraries(sqfvm_arma_config PUBLIC slibsqfvm)
+
 # Include sub-projects.
 add_subdirectory(sqfvm_language_server)
+add_subdirectory(sqfvm_debug_adapter)
