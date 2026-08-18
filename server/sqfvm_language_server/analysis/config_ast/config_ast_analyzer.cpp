@@ -123,10 +123,10 @@ void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::commit()
             // Add new includes
             std::vector<database::tables::t_file_include> file_includes;
             for (auto &it: m_file_include) {
-                auto included_path_file = m_context.db_get_file_from_path(it.included_path);
+                auto included_path_file = m_context.db_get_file_from_path(it.included_path, true);
                 if (!included_path_file.has_value())
                     continue;
-                auto source_path_file = m_context.db_get_file_from_path(it.source_path);
+                auto source_path_file = m_context.db_get_file_from_path(it.source_path, true);
                 if (!source_path_file.has_value())
                     continue;
                 file_includes.emplace_back(
@@ -178,18 +178,15 @@ void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::commit()
         storage.commit();
 #endif
     }
-    catch (std::exception &e) {
+    catch (const std::exception &) {
 #if !defined(_DEBUG)
         storage.rollback();
 #endif
-        throw e;
+        throw;
     }
 
 
 }
-
-#pragma clang diagnostic push
-#pragma ide diagnostic ignored "misc-no-recursion"
 
 void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::recurse(
         const sqf::parser::config::bison::astnode &parent) {
@@ -205,8 +202,6 @@ void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::recurse(
         visitor->exit(*this, parent, m_descend_ast_nodes);
     }
 }
-
-#pragma clang diagnostic pop
 
 void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::analyze(sqf::runtime::runtime &runtime) {
     for (auto &visitor: m_visitors) {

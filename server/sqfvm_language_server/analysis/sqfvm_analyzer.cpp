@@ -57,6 +57,11 @@ void sqfvm::language_server::analysis::sqfvm_analyzer::analyze() {
         return;
     }
     m_preprocessed_text = preprocessed_opt.value();
+    std::stable_sort(
+            m_offset_pairs.begin(), m_offset_pairs.end(),
+            [](const offset_pair &left, const offset_pair &right) {
+                return left.preprocessed_offset < right.preprocessed_offset;
+            });
 
     analyze(*m_runtime);
 }

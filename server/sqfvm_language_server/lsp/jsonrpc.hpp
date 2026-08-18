@@ -1,23 +1,26 @@
 #ifndef SQFVM_LANGUAGE_SERVER_LSP_JSONRPC_HPP
 #define SQFVM_LANGUAGE_SERVER_LSP_JSONRPC_HPP
 
-
-#include <iostream>
-#include <unordered_map>
-#include <thread>
-#include <atomic>
-#include <mutex>
-#include <queue>
-#include <utility>
-#include <vector>
 #include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <condition_variable>
+#include <cctype>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <queue>
+#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <charconv>
-#include <functional>
-#include <variant>
-#include <optional>
-#include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include "nlohmann/json.hpp"
 
@@ -25,16 +28,17 @@
 #define JSONRPC_DUMP_CHAT_TO_FILE
 #endif
 #ifdef JSONRPC_DUMP_CHAT_TO_FILE
-
-#include <fstream>
 #include <filesystem>
-#include <stdexcept>
-
+#include <fstream>
 #endif
 
 class jsonrpc {
     static constexpr size_t buffersize = 1024 * 4;
-    static constexpr const char *newline = "\n";
+    static constexpr size_t max_content_length = 64 * 1024 * 1024;
+    static constexpr size_t max_header_line_length = 8 * 1024;
+    static constexpr size_t max_header_block_length = 64 * 1024;
+    static constexpr std::string_view newline = "\r\n";
+
 public:
     struct rpcmessage {
         std::string protocol_version;
@@ -45,16 +49,14 @@ public:
 
         [[maybe_unused]] rpcmessage() : protocol_version("2.0"), id({}), method({}), result(), params() {}
 
-        [[maybe_unused]] rpcmessage(std::optional<size_t> id, std::string method) : protocol_version("2.0"), id(id),
-                                                                                    method(std::move(method)), result(),
-                                                                                    params() {}
+        [[maybe_unused]] rpcmessage(std::optional<size_t> id, std::string method)
+                : protocol_version("2.0"), id(id), method(std::move(method)), result(), params() {}
 
         [[maybe_unused]] rpcmessage(std::optional<size_t> id, std::string method, nlohmann::json params)
-                : protocol_version("2.0"), id(id), method(std::move(method)), result(), params(params) {}
+                : protocol_version("2.0"), id(id), method(std::move(method)), result(), params(std::move(params)) {}
 
-        [[maybe_unused]] rpcmessage(std::optional<size_t> id, nlohmann::json result) : protocol_version("2.0"), id(id),
-                                                                                       method({}), result(result),
-                                                                                       params() {}
+        [[maybe_unused]] rpcmessage(std::optional<size_t> id, nlohmann::json result)
+                : protocol_version("2.0"), id(id), method({}), result(std::move(result)), params() {}
 
         [[nodiscard]] nlohmann::json serialize() const {
             nlohmann::json res = {{"jsonrpc", protocol_version}};
@@ -78,10 +80,12 @@ public:
             res.protocol_version = json.contains("jsonrpc") ? json["jsonrpc"].get<std::string>() : std::string();
             if (json.contains("id")) {
                 if (json["id"].is_string()) {
-                    auto id_string = json["id"].get<std::string>();
-                    res.id = std::stoull(id_string);
-                } else if (json["id"].is_number()) {
+                    res.id = std::stoull(json["id"].get<std::string>());
+                } else if (json["id"].is_number_unsigned()) {
                     res.id = json["id"].get<size_t>();
+                } else if (json["id"].is_number_integer()) {
+                    const auto signed_id = json["id"].get<std::int64_t>();
+                    res.id = signed_id >= 0 ? std::optional<size_t>(static_cast<size_t>(signed_id)) : std::nullopt;
                 } else {
                     res.id = std::nullopt;
                 }
@@ -108,290 +112,419 @@ public:
         std::vector<header_value_pair> headers;
         rpcmessage message;
     };
+
     enum destruct_strategy {
         detach,
         join
     };
+
     enum parse_error_strategy {
         exception,
         skip
     };
+
     using mthd = std::function<void(jsonrpc &jsonrpc, const rpcmessage &msg)>;
+
 private:
-    std::mutex m_read_mutex;
-    std::mutex m_write_mutex;
-    std::istream &m_in;
-    std::ostream &m_out;
-    std::atomic<size_t> m_counter;
-    bool *m_read_terminate;
-    bool *m_write_terminate;
+    struct shared_state {
+        shared_state(
+                std::istream &input,
+                std::ostream &output,
+                parse_error_strategy error_strategy)
+                : in(&input), out(&output), parse_strategy(error_strategy) {}
+
+        std::istream *in;
+        std::ostream *out;
+        parse_error_strategy parse_strategy;
+        std::atomic<size_t> counter{0};
+        std::atomic_bool read_stop{false};
+
+        std::mutex read_mutex;
+        std::condition_variable read_cv;
+        std::queue<rpcframe> qin;
+        bool read_finished = false;
+        bool wait_interrupted = false;
+        std::exception_ptr read_error;
+
+        std::mutex write_mutex;
+        std::condition_variable write_cv;
+        std::queue<rpcframe> qout;
+        bool write_stopping = false;
+        std::exception_ptr write_error;
+    };
+
+    enum class line_read_result {
+        line,
+        eof,
+        too_long
+    };
+
+    std::shared_ptr<shared_state> m_state;
+    destruct_strategy m_destruct_strategy;
     std::thread m_read_thread;
     std::thread m_write_thread;
-    destruct_strategy m_destruct_strategy;
-    parse_error_strategy m_parse_error_strategy;
-
-    std::queue<rpcframe> m_qin;
-    std::queue<rpcframe> m_qout;
     std::unordered_map<std::string, mthd> m_methods;
+
 public:
-    jsonrpc(std::istream &sin, std::ostream &sout, destruct_strategy destruct, parse_error_strategy parse_error) :
-            m_in(sin),
-            m_out(sout),
-            m_read_terminate(new bool(false)),
-            m_write_terminate(new bool(false)),
-            m_read_thread(&jsonrpc::method_read, this),
-            m_write_thread(&jsonrpc::method_write, this),
-            m_destruct_strategy(destruct),
-            m_parse_error_strategy(parse_error) {
+    jsonrpc(
+            std::istream &sin,
+            std::ostream &sout,
+            destruct_strategy destruct,
+            parse_error_strategy parse_error)
+            : m_state(std::make_shared<shared_state>(sin, sout, parse_error)),
+              m_destruct_strategy(destruct) {
+        // Workers capture only fully constructed shared state. This also keeps that
+        // state alive when a blocking reader has to be detached during shutdown.
+        m_read_thread = std::thread(&jsonrpc::method_read, m_state);
+        m_write_thread = std::thread(&jsonrpc::method_write, m_state);
     }
 
-    ~jsonrpc() {
-        *m_read_terminate = true;
-        *m_write_terminate = true;
-        switch (m_destruct_strategy) {
-            case detach:
-                m_read_thread.detach();
-                m_write_thread.detach();
-                break;
-            case join:
-                m_read_thread.join();
-                m_write_thread.join();
-                break;
-        }
+    ~jsonrpc() noexcept {
+        stop_workers();
     }
 
     jsonrpc(const jsonrpc &) = delete;
+    jsonrpc &operator=(const jsonrpc &) = delete;
 
-    jsonrpc(jsonrpc &&source) noexcept:
-            m_in(source.m_in),
-            m_out(source.m_out),
-            m_counter(source.m_counter.load()),
-            m_read_terminate(source.m_read_terminate),
-            m_write_terminate(source.m_write_terminate),
-            m_read_thread(std::move(source.m_read_thread)),
-            m_write_thread(std::move(source.m_write_thread)),
-            m_destruct_strategy(source.m_destruct_strategy),
-            m_parse_error_strategy(source.m_parse_error_strategy),
-            m_qin(std::move(source.m_qin)),
-            m_qout(std::move(source.m_qout)),
-            m_methods(std::move(source.m_methods)) {}
+    jsonrpc(jsonrpc &&source) noexcept
+            : m_state(std::move(source.m_state)),
+              m_destruct_strategy(source.m_destruct_strategy),
+              m_read_thread(std::move(source.m_read_thread)),
+              m_write_thread(std::move(source.m_write_thread)),
+              m_methods(std::move(source.m_methods)) {}
+
+    jsonrpc &operator=(jsonrpc &&) = delete;
 
     void register_method(const std::string &name, mthd callback) {
         m_methods[name] = std::move(callback);
     }
 
+    size_t next_request_id() {
+        return m_state->counter.fetch_add(1, std::memory_order_relaxed);
+    }
 
     // Attempts to handle a single input frame.
     // Returns true if a frame was dequeued and false if not.
     bool handle_single_message() {
         rpcframe frame;
         {
-            std::lock_guard lock(m_read_mutex);
-            if (m_qin.empty()) {
+            std::lock_guard lock(m_state->read_mutex);
+            if (m_state->qin.empty()) {
+                if (m_state->read_finished && m_state->read_error) {
+                    std::rethrow_exception(m_state->read_error);
+                }
                 return false;
             }
-            frame = m_qin.front();
-            m_qin.pop();
+            frame = std::move(m_state->qin.front());
+            m_state->qin.pop();
         }
 
-        auto iter = m_methods.find(frame.message.method);
-        if (iter == m_methods.end()) { return true; }
-        auto mthd = iter->second;
-        mthd(*this, frame.message);
+        const auto iter = m_methods.find(frame.message.method);
+        if (iter == m_methods.end()) {
+            return true;
+        }
+        iter->second(*this, frame.message);
         return true;
+    }
+
+    // Blocks until a frame, EOF, a parser failure, or an explicit wake-up.
+    // Returns true when a frame is ready to be handled.
+    bool wait_for_message() {
+        std::unique_lock lock(m_state->read_mutex);
+        m_state->read_cv.wait(lock, [&] {
+            return !m_state->qin.empty()
+                   || m_state->read_finished
+                   || m_state->wait_interrupted;
+        });
+        m_state->wait_interrupted = false;
+        if (!m_state->qin.empty()) {
+            return true;
+        }
+        if (m_state->read_error) {
+            std::rethrow_exception(m_state->read_error);
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool input_exhausted() const {
+        std::lock_guard lock(m_state->read_mutex);
+        return m_state->read_finished && m_state->qin.empty();
+    }
+
+    void interrupt_wait() {
+        {
+            std::lock_guard lock(m_state->read_mutex);
+            m_state->wait_interrupted = true;
+        }
+        m_state->read_cv.notify_all();
     }
 
     void send(const rpcmessage &msg) {
         rpcframe frame;
         frame.message = msg;
-        frame.headers.push_back({"Content-Type", "application/json-rpc;charset=utf-8", rpcframe::header_kind::other});
+        frame.headers.push_back({"Content-Type", "application/vscode-jsonrpc; charset=utf-8",
+                                 rpcframe::header_kind::other});
         {
-            std::lock_guard lock(m_write_mutex);
-            m_qout.push(frame);
+            std::lock_guard lock(m_state->write_mutex);
+            if (m_state->write_error) {
+                std::rethrow_exception(m_state->write_error);
+            }
+            if (m_state->write_stopping) {
+                return;
+            }
+            m_state->qout.push(std::move(frame));
         }
+        m_state->write_cv.notify_one();
     }
 
 private:
-    void method_read() {
-        bool *terminate = m_read_terminate;
-        char buffer[buffersize];
-        std::vector<char> message_buffer;
-        size_t content_length = 0;
-
-#ifdef JSONRPC_DUMP_CHAT_TO_FILE
-        std::filesystem::path p("jsonrpc-read-dump.txt");
-        p = std::filesystem::absolute(p);
-        std::fstream dbg_dump(p, std::fstream::out);
-        if (!dbg_dump.good()) {
-            throw std::runtime_error("Failed to open dump file");
+    static bool ascii_iequals(std::string_view left, std::string_view right) {
+        if (left.size() != right.size()) {
+            return false;
         }
-#endif
-        rpcframe frame;
-        rpcframe::header_value_pair header;
-        enum estate {
-            read_header, read_header_content, read_content
-        };
-        estate state = read_header;
-
-        while (!*terminate) {
-            switch (state) {
-                case read_header: {
-                    m_in.read(buffer, 1);
-                    auto c = buffer[0];
-#ifdef JSONRPC_DUMP_CHAT_TO_FILE
-                    dbg_dump << c;
-                    dbg_dump.flush();
-#endif
-                    if (c == ':') {
-                        state = read_header_content;
-                        header.key = std::string(message_buffer.begin(), message_buffer.end());
-                        message_buffer.clear();
-                        if (header.key == "Content-Length") {
-                            header.kind = rpcframe::header_kind::content_length;
-                        } else {
-                            header.kind = rpcframe::header_kind::other;
-                        }
-                    } else if (c == '\n') {
-                        auto findres = std::find_if(frame.headers.begin(), frame.headers.end(),
-                                                    [](rpcframe::header_value_pair &header) -> bool {
-                                                        return header.kind == rpcframe::header_kind::content_length;
-                                                    });
-                        if (findres == frame.headers.end()) {
-                            switch (m_parse_error_strategy) {
-                                case jsonrpc::exception:
-                                    throw std::runtime_error("No Content-Length header passed");
-                                case jsonrpc::skip:
-                                    frame = {};
-                                    continue;
-                            }
-                        }
-                        auto content_length_res = std::from_chars(findres->value.data(),
-                                                                  findres->value.data() + findres->value.size(),
-                                                                  content_length);
-                        if (content_length_res.ec == std::errc::invalid_argument) {
-                            switch (m_parse_error_strategy) {
-                                case jsonrpc::exception:
-                                    throw std::runtime_error("Failed to parse Content-Length");
-                                case jsonrpc::skip:
-                                    frame = {};
-                                    continue;
-                            }
-                        }
-                        state = read_content;
-                        message_buffer.clear();
-                    } else {
-                        message_buffer.push_back(c);
-                    }
-                }
-                    break;
-                case read_header_content: {
-                    m_in.read(buffer, 1);
-                    auto c = buffer[0];
-#ifdef JSONRPC_DUMP_CHAT_TO_FILE
-                    dbg_dump << c;
-                    dbg_dump.flush();
-#endif
-                    if (c == '\n') {
-                        state = read_header;
-                        std::vector<char>::difference_type off = 0;
-                        for (; off < message_buffer.size() && std::isspace(message_buffer[off]) && off >= 0; off++);
-                        header.value = std::string(message_buffer.begin() + off, message_buffer.end());
-                        frame.headers.push_back(header);
-                        message_buffer.clear();
-                    } else {
-                        message_buffer.push_back(c);
-                    }
-
-                }
-                    break;
-                case read_content: {
-                    if (content_length == 0) {
-                        auto data = std::string(message_buffer.begin(), message_buffer.end());
-                        message_buffer.clear();
-                        state = read_header;
-                        frame.message = rpcmessage::deserialize(nlohmann::json::parse(data, nullptr, true, false));
-                        {
-                            std::lock_guard lock(m_read_mutex);
-                            m_qin.push(frame);
-                        }
-                        frame = {};
-                    } else {
-                        auto read = m_in.read(buffer, std::min(content_length, buffersize)).gcount();
-                        message_buffer.insert(message_buffer.end(), buffer, buffer + read);
-                        content_length -= read;
-#ifdef JSONRPC_DUMP_CHAT_TO_FILE
-                        dbg_dump << std::string_view(buffer, read);
-                        dbg_dump.flush();
-#endif
-                    }
-                }
-                    break;
+        for (size_t i = 0; i < left.size(); ++i) {
+            const auto l = static_cast<unsigned char>(left[i]);
+            const auto r = static_cast<unsigned char>(right[i]);
+            if (std::tolower(l) != std::tolower(r)) {
+                return false;
             }
         }
-
-        delete terminate;
+        return true;
     }
 
-    void method_write() {
-        bool *terminate = m_write_terminate;
+    static std::string_view trim_ascii_space(std::string_view value) {
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.front()))) {
+            value.remove_prefix(1);
+        }
+        while (!value.empty() && std::isspace(static_cast<unsigned char>(value.back()))) {
+            value.remove_suffix(1);
+        }
+        return value;
+    }
+
+    static line_read_result read_header_line(shared_state &state, std::string &line) {
+        line.clear();
+        bool too_long = false;
+        char character = 0;
+        while (state.in->get(character)) {
+            if (character == '\n') {
+                if (!line.empty() && line.back() == '\r') {
+                    line.pop_back();
+                }
+                return too_long ? line_read_result::too_long : line_read_result::line;
+            }
+            if (line.size() < max_header_line_length) {
+                line.push_back(character);
+            } else {
+                too_long = true;
+            }
+        }
+        return line_read_result::eof;
+    }
+
+    static bool report_parse_error(shared_state &state, const std::string &message) {
+        if (state.parse_strategy == parse_error_strategy::exception) {
+            throw std::runtime_error(message);
+        }
+        return false;
+    }
+
+    static bool read_frame(const std::shared_ptr<shared_state> &state) {
+        std::optional<size_t> content_length;
+        size_t header_block_length = 0;
+        bool valid_headers = true;
+        std::string line;
+
+        while (!state->read_stop.load(std::memory_order_relaxed)) {
+            const auto line_result = read_header_line(*state, line);
+            if (line_result == line_read_result::eof) {
+                return false;
+            }
+            header_block_length += line.size() + 2;
+            if (line_result == line_read_result::too_long
+                || header_block_length > max_header_block_length) {
+                valid_headers = report_parse_error(*state, "JSON-RPC header block is too large");
+            }
+            if (line.empty()) {
+                break;
+            }
+
+            const auto separator = line.find(':');
+            if (separator == std::string::npos) {
+                valid_headers = report_parse_error(*state, "Malformed JSON-RPC header") && valid_headers;
+                continue;
+            }
+
+            const auto name = trim_ascii_space(std::string_view(line).substr(0, separator));
+            const auto value = trim_ascii_space(std::string_view(line).substr(separator + 1));
+            if (!ascii_iequals(name, "Content-Length")) {
+                continue;
+            }
+            if (content_length.has_value()) {
+                valid_headers = report_parse_error(*state, "Duplicate Content-Length header") && valid_headers;
+                continue;
+            }
+
+            size_t parsed_length = 0;
+            const auto parse_result = std::from_chars(
+                    value.data(), value.data() + value.size(), parsed_length);
+            if (value.empty()
+                || parse_result.ec != std::errc{}
+                || parse_result.ptr != value.data() + value.size()) {
+                valid_headers = report_parse_error(*state, "Failed to parse Content-Length") && valid_headers;
+                continue;
+            }
+            content_length = parsed_length;
+        }
+
+        if (state->read_stop.load(std::memory_order_relaxed)) {
+            return false;
+        }
+        if (!valid_headers || !content_length.has_value()) {
+            if (!content_length.has_value()) {
+                report_parse_error(*state, "No Content-Length header passed");
+            }
+            return true;
+        }
+        if (*content_length > max_content_length) {
+            report_parse_error(*state, "JSON-RPC message exceeds the 64 MiB limit");
+            // Without accepting an unbounded body, the stream cannot be safely
+            // resynchronized. Treat an oversized frame as the end of this input.
+            return false;
+        }
+
+        std::string body(*content_length, '\0');
+        size_t offset = 0;
+        while (offset < body.size()) {
+            const auto chunk_size = std::min(buffersize, body.size() - offset);
+            state->in->read(body.data() + offset, static_cast<std::streamsize>(chunk_size));
+            const auto read_count = state->in->gcount();
+            if (read_count <= 0) {
+                return false;
+            }
+            offset += static_cast<size_t>(read_count);
+        }
 
 #ifdef JSONRPC_DUMP_CHAT_TO_FILE
-        std::filesystem::path p("jsonrpc-write-dump.txt");
-        p = std::filesystem::absolute(p);
-        std::fstream dbg_dump(p, std::fstream::out);
-        if (!dbg_dump.good()) {
-            throw std::runtime_error("Failed to open dump file");
+        {
+            std::fstream dump("jsonrpc-read-dump.txt", std::fstream::out | std::fstream::app);
+            if (dump.good()) {
+                dump << "Content-Length: " << body.size() << newline << newline << body;
+            }
         }
 #endif
 
-        while (!*terminate) {
-            bool queue_empty;
-
+        try {
+            auto parsed = nlohmann::json::parse(body);
+            rpcframe frame;
+            frame.message = rpcmessage::deserialize(parsed);
             {
-                std::lock_guard lock(m_write_mutex);
-                queue_empty = m_qout.empty();
+                std::lock_guard lock(state->read_mutex);
+                state->qin.push(std::move(frame));
             }
-            if (queue_empty) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            } else {
-                rpcframe frame;
+            state->read_cv.notify_one();
+        } catch (...) {
+            if (state->parse_strategy == parse_error_strategy::exception) {
+                throw;
+            }
+            // A known-length malformed body can be skipped without losing frame
+            // synchronization. Continue with the next header block.
+        }
+        return true;
+    }
 
-                // Dequeue single frame
-                {
-                    std::lock_guard lock(m_write_mutex);
-                    frame = m_qout.front();
-                    m_qout.pop();
-                }
+    static void method_read(std::shared_ptr<shared_state> state) noexcept {
+        try {
+            while (!state->read_stop.load(std::memory_order_relaxed) && read_frame(state)) {
+            }
+        } catch (...) {
+            std::lock_guard lock(state->read_mutex);
+            state->read_error = std::current_exception();
+        }
+        {
+            std::lock_guard lock(state->read_mutex);
+            state->read_finished = true;
+        }
+        state->read_cv.notify_all();
+    }
 
-                auto json = frame.message.serialize();
-                auto dumped = json.dump();
+    static void write_frame(shared_state &state, const rpcframe &frame) {
+        const auto dumped = frame.message.serialize().dump();
+        *state.out << "Content-Length: " << dumped.size() << newline;
+        for (const auto &header: frame.headers) {
+            if (header.kind != rpcframe::header_kind::content_length) {
+                *state.out << header.key << ": " << header.value << newline;
+            }
+        }
+        *state.out << newline << dumped;
+        state.out->flush();
+        if (!state.out->good()) {
+            throw std::runtime_error("Failed to write JSON-RPC frame");
+        }
 
-                // Send frame over m_out
-                m_out << "Content-Length: " << dumped.size() << newline;
 #ifdef JSONRPC_DUMP_CHAT_TO_FILE
-                dbg_dump << "Content-Length: " << dumped.size() << newline;
-                dbg_dump.flush();
+        std::fstream dump("jsonrpc-write-dump.txt", std::fstream::out | std::fstream::app);
+        if (dump.good()) {
+            dump << "Content-Length: " << dumped.size() << newline << newline << dumped;
+        }
 #endif
-                for (const auto &header: frame.headers) {
-                    if (header.kind == rpcframe::header_kind::content_length) {
+    }
+
+    static void method_write(std::shared_ptr<shared_state> state) noexcept {
+        try {
+            while (true) {
+                rpcframe frame;
+                {
+                    std::unique_lock lock(state->write_mutex);
+                    state->write_cv.wait(lock, [&] {
+                        return state->write_stopping || !state->qout.empty();
+                    });
+                    if (state->qout.empty()) {
+                        if (state->write_stopping) {
+                            return;
+                        }
                         continue;
                     }
-                    m_out << header.key << ": " << header.value << newline;
-#ifdef JSONRPC_DUMP_CHAT_TO_FILE
-                    dbg_dump << header.key << ": " << header.value << newline;
-                    dbg_dump.flush();
-#endif
+                    frame = std::move(state->qout.front());
+                    state->qout.pop();
                 }
-                m_out << newline << dumped;
-#ifdef JSONRPC_DUMP_CHAT_TO_FILE
-                dbg_dump << newline << dumped;
-                dbg_dump.flush();
-#endif
-                m_out.flush();
+                write_frame(*state, frame);
+            }
+        } catch (...) {
+            std::lock_guard lock(state->write_mutex);
+            state->write_error = std::current_exception();
+            while (!state->qout.empty()) {
+                state->qout.pop();
             }
         }
+    }
 
-        delete terminate;
+    void stop_workers() noexcept {
+        if (!m_state) {
+            return;
+        }
+
+        m_state->read_stop.store(true, std::memory_order_relaxed);
+        interrupt_wait();
+        {
+            std::lock_guard lock(m_state->write_mutex);
+            m_state->write_stopping = true;
+        }
+        m_state->write_cv.notify_all();
+
+        if (m_write_thread.joinable()) {
+            // The writer exits only after every queued response/notification has
+            // been written, regardless of the reader destruction strategy.
+            m_write_thread.join();
+        }
+        if (m_read_thread.joinable()) {
+            if (m_destruct_strategy == destruct_strategy::join) {
+                m_read_thread.join();
+            } else {
+                m_read_thread.detach();
+            }
+        }
+        m_state.reset();
     }
 };
 

@@ -7,9 +7,6 @@
 #include "analysis/analyzer.hpp"
 #include "runtime/runtime.h"
 #include "database/context.hpp"
-#include "file_system_watcher.hpp"
-
-#include <Poco/DirectoryWatcher.h>
 #include <filesystem>
 #include <vector>
 #include <memory>
@@ -25,7 +22,7 @@ namespace sqfvm::language_server {
         std::shared_ptr<database::context> m_context;
         std::unordered_map<::lsp::data::document_uri, ::lsp::data::integer> m_versions;
         sqfvm_factory m_sqfvm_factory;
-        file_system_watcher m_file_system_watcher;
+        std::vector<std::filesystem::path> m_ignored_paths;
         std::mutex m_analyze_mutex;
 
         database::context::operations::errlogfnc_t context_err_log() {
@@ -38,6 +35,12 @@ namespace sqfvm::language_server {
         }
 
         void add_ignored_paths(const std::filesystem::path &workspace, const std::filesystem::path &lsp_folder);
+
+        [[nodiscard]] bool is_ignored_path(const std::filesystem::path &path) const;
+
+        [[nodiscard]] bool supports_path(const std::filesystem::path &path) const;
+
+        void register_file_watcher();
 
         bool delete_file(const std::filesystem::path &file);
 
@@ -58,14 +61,11 @@ namespace sqfvm::language_server {
 
         void debug_print_sqfvm_vpath_start_parameters();
 
-        void file_system_item_added(const std::filesystem::path &path,
-                                    bool is_directory);
+        bool index_created_path(const std::filesystem::path &path);
 
-        void file_system_item_removed(const std::filesystem::path &path,
-                                      bool is_directory);
+        bool index_changed_path(const std::filesystem::path &path);
 
-        void file_system_item_modified(const std::filesystem::path &path,
-                                       bool is_directory);
+        bool index_deleted_path(const std::filesystem::path &path);
 
         [[nodiscard]] std::string add_or_update_pboprefix_mapping_safe(const std::filesystem::path &);
 
@@ -84,11 +84,20 @@ namespace sqfvm::language_server {
 
         void after_initialize(const ::lsp::data::initialize_params &params) override;
 
+        void on_initialized() override;
+
         void on_workspace_didChangeConfiguration(const ::lsp::data::did_change_configuration_params &params) override;
+
+        void on_workspace_didChangeWatchedFiles(
+                const ::lsp::data::did_change_watched_files_params &params) override;
 
         void on_textDocument_didOpen(const ::lsp::data::did_open_text_document_params &params) override;
 
         void on_textDocument_didChange(const ::lsp::data::did_change_text_document_params &params) override;
+
+        void on_textDocument_didSave(const ::lsp::data::did_save_text_document_params &params) override;
+
+        void on_textDocument_didClose(const ::lsp::data::did_close_text_document_params &params) override;
 
         std::optional<std::vector<lsp::data::location>>
         on_textDocument_references(const lsp::data::references_params &params) override;

@@ -21,9 +21,24 @@ void lsp::server::register_methods() {
                 }
             });
     m_rpc.register_method(
+            "initialized", [&](jsonrpc &, const jsonrpc::rpcmessage &) {
+                try {
+                    on_initialized();
+                }
+                catch (const std::exception &e) {
+                    std::stringstream sstream;
+                    sstream << "rpc call 'initialized' failed with: '" << e.what() << "'.";
+                    window_logMessage(data::message_type::Log, sstream.str());
+                }
+            });
+    m_rpc.register_method(
             "shutdown", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
-                kill();
                 on_shutdown();
+                rpc.send({msg.id, nlohmann::json(nullptr)});
+            });
+    m_rpc.register_method(
+            "exit", [&](jsonrpc &, const jsonrpc::rpcmessage &) {
+                kill();
             });
     m_rpc.register_method(
             "textDocument/didOpen", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
@@ -214,17 +229,32 @@ void lsp::server::register_methods() {
                     window_logMessage(data::message_type::Log, sstream.str());
                 }
             });
+    m_rpc.register_method(
+            "workspace/didChangeWatchedFiles", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+                try {
+                    auto params = data::did_change_watched_files_params::from_json(msg.params.value());
+                    on_workspace_didChangeWatchedFiles(params);
+                }
+                catch (const std::exception &e) {
+                    std::stringstream sstream;
+                    sstream << "rpc call 'workspace/didChangeWatchedFiles' failed with: '" << e.what() << "'.";
+                    window_logMessage(data::message_type::Log, sstream.str());
+                }
+            });
 }
 
 void lsp::server::listen() {
-    while (!m_die) {
+    while (!m_die.load(std::memory_order_relaxed)) {
         if (!m_rpc.handle_single_message()) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            continue;
+            if (m_rpc.input_exhausted()) {
+                break;
+            }
+            m_rpc.wait_for_message();
         }
     }
 }
 
 void lsp::server::kill() {
-    m_die = true;
+    m_die.store(true, std::memory_order_relaxed);
+    m_rpc.interrupt_wait();
 }

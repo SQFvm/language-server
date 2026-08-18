@@ -47,15 +47,11 @@ namespace x39 {
                 m_fragment_length(0) {
         }
 
-#pragma clang diagnostic push
-#pragma ide diagnostic ignored "google-explicit-constructor"
-
         uri(const char *input) : uri(std::string_view(input)) {}
 
         uri(const std::string &input) : uri(std::string_view(input)) {}
 
         uri(std::string_view input) : uri()
-#pragma clang diagnostic pop
         {
             auto &output = m_data;
             output.reserve(input.size()); // parsed string is always at max as long as input

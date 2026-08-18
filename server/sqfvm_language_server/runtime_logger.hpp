@@ -21,18 +21,18 @@ namespace sqfvm::language_server {
                   m_func(std::move(func)) {}
 
         void log(const LogMessageBase &base) override {
-            m_vscode_log_func(base);
             // Skip virtual file lookup errors
             if (base.getErrorCode() >= 70000 && base.getErrorCode() < 80000 && base.getErrorCode() != 70014) {
                 return;
             }
+            m_vscode_log_func(base);
             using namespace sqlite_orm;
-            auto &message = dynamic_cast<const logmessage::RuntimeLogMessageBase &>(base);
+            auto *message = dynamic_cast<const logmessage::RuntimeLogMessageBase *>(&base);
             if (message == nullptr) {
                 return;
             }
 
-            auto location = message.location();
+            auto location = message->location();
             auto uri = sanitize_to_uri(location.path);
             auto path_str = sanitize_to_string(uri);
             auto path = std::filesystem::path(path_str).lexically_normal();
@@ -49,12 +49,12 @@ namespace sqfvm::language_server {
             sqfvm::language_server::database::tables::t_diagnostic msg;
             msg.file_fk = file->id_pk;
             msg.source_file_fk = file->id_pk;
-            msg.line = location.line - 1;
+            msg.line = location.line > 0 ? location.line - 1 : 0;
             msg.column = location.col;
             msg.offset = location.offset;
             msg.length = location.length;
             msg.content = std::to_string(base.getErrorCode());
-            msg.message = message.formatMessage();
+            msg.message = message->formatMessage();
             {
                 std::stringstream sstream;
                 sstream << "SQFVM-" << std::setfill('0') << std::setw(5) << base.getErrorCode();

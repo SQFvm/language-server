@@ -29,7 +29,7 @@ namespace sqf {
     namespace types {
         class d_astnode : public sqf::runtime::data {
         public:
-            using data_type = sqf::runtime::t_scalar;
+            using data_type = sqf::runtime::t_astnode;
         private:
             const sqf::parser::sqf::bison::astnode *m_node;
         protected:
@@ -601,7 +601,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::init
                     "Returns the children of the given AST node.",
                     [](auto &runtime, value::cref &right) -> sqf::runtime::value {
                         auto d_node = right.data<d_astnode>();
-                        auto children = d_node->node().children;
+                        const auto &children = d_node->node().children;
                         std::vector<sqf::runtime::value> result;
                         result.reserve(children.size());
                         for (auto &child: children) {
@@ -930,7 +930,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::init
     if (!parse_result) {
         return;
     }
-    m_start_script = std::move(parse_result);
+    m_enter_script = std::move(parse_result);
 }
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::initialize_exit_script(
@@ -958,7 +958,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::init
     if (!parse_result) {
         return;
     }
-    m_start_script = std::move(parse_result);
+    m_exit_script = std::move(parse_result);
 }
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::initialize_end_script(
@@ -986,7 +986,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::init
     if (!parse_result) {
         return;
     }
-    m_start_script = std::move(parse_result);
+    m_end_script = std::move(parse_result);
 }
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::initialize_analyze_script(
@@ -1014,13 +1014,15 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::init
     if (!parse_result) {
         return;
     }
-    m_start_script = std::move(parse_result);
+    m_analyze_script = std::move(parse_result);
 }
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::enter(
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a,
         const sqf::parser::sqf::bison::astnode &node,
         const std::vector<const ::sqf::parser::sqf::bison::astnode *> &parent_nodes) {
+    if (m_is_disabled || !m_enter_script.has_value())
+        return;
     auto d_node = std::make_shared<d_astnode>();
     d_node->node(node);
     auto d_parent_nodes = std::make_shared<d_array>();
@@ -1036,6 +1038,8 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::exit
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a,
         const sqf::parser::sqf::bison::astnode &node,
         const std::vector<const ::sqf::parser::sqf::bison::astnode *> &parent_nodes) {
+    if (m_is_disabled || !m_exit_script.has_value())
+        return;
     auto d_node = std::make_shared<d_astnode>();
     d_node->node(node);
     auto d_parent_nodes = std::make_shared<d_array>();
@@ -1049,12 +1053,16 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::exit
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::end(
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a) {
-    call(runtime_of(a), m_exit_script, {});
+    if (m_is_disabled || !m_end_script.has_value())
+        return;
+    call(runtime_of(a), m_end_script, {});
 }
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::scripted_visitor::analyze(
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &sqf_ast_analyzer,
         const sqfvm::language_server::database::context &context) {
+    if (m_is_disabled || !m_analyze_script.has_value())
+        return;
     ast_visitor::analyze(sqf_ast_analyzer, context);
     call(runtime_of(sqf_ast_analyzer), m_analyze_script, {});
 }

@@ -7,7 +7,9 @@
 #include <string>
 #include <filesystem>
 #include <algorithm>
+#include <cctype>
 #include <chrono>
+#include <optional>
 #include <string_view>
 
 inline static std::string_view to_string_view(sqf::parser::sqf::bison::astkind kind) {
@@ -97,7 +99,8 @@ inline static std::string sqf_destringify(std::string_view input) {
 }
 
 inline static bool iequal(std::string_view left, std::string_view right) {
-    return std::equal(left.begin(), left.end(), right.begin(), right.end(), [](auto a, auto b) {
+    return left.size() == right.size()
+           && std::equal(left.begin(), left.end(), right.begin(), [](unsigned char a, unsigned char b) {
         return std::tolower(a) == std::tolower(b);
     });
 }
@@ -113,13 +116,38 @@ inline static bool is_subpath(const std::filesystem::path &path, const std::file
 }
 
 // Method to get a clear & clean uri string out of the uri provided by vscode.
+inline static std::optional<std::filesystem::path> file_uri_to_path(const lsp::data::uri &uri) {
+    if (!iequal(uri.schema(), "file"))
+        return std::nullopt;
+
+    std::string path(uri.path());
+    const std::string host(uri.host());
+#if defined(_WIN32)
+    if (!host.empty() && !iequal(host, "localhost")) {
+        path = "//" + host + "/" + path;
+    } else if (path.size() >= 3 && path[0] == '/' && std::isalpha(static_cast<unsigned char>(path[1]))
+               && path[2] == ':') {
+        path.erase(path.begin());
+    }
+#else
+    if (!host.empty() && !iequal(host, "localhost")) {
+        path = "//" + host + "/" + path;
+    } else if (path.empty() || path.front() != '/') {
+        path.insert(path.begin(), '/');
+    }
+#endif
+    std::u8string utf8_path;
+    utf8_path.reserve(path.size());
+    for (const auto byte: path)
+        utf8_path.push_back(static_cast<char8_t>(static_cast<unsigned char>(byte)));
+    return std::filesystem::path(utf8_path).lexically_normal();
+}
+
 inline static std::string sanitize_to_string(const lsp::data::uri &uri) {
-    std::string dpath;
-    dpath.reserve(uri.path().length());
-    dpath.append(uri.path());
-    std::filesystem::path data_path(dpath);
-    data_path = data_path.lexically_normal();
-    dpath = data_path.string();
+    auto path = file_uri_to_path(uri);
+    if (!path.has_value())
+        return {};
+    auto dpath = path->string();
     std::replace(dpath.begin(), dpath.end(), '\\', '/');
     return dpath;
 }
@@ -129,6 +157,17 @@ inline static lsp::data::uri sanitize_to_uri(const std::string_view sv) {
     auto path = std::filesystem::path(sv).lexically_normal();
     auto str = path.string();
     std::replace(str.begin(), str.end(), '\\', '/');
+    if (str.starts_with("//")) {
+        const auto separator = str.find('/', 2);
+        if (separator != std::string::npos) {
+            return lsp::data::uri(
+                    "file", {}, {}, str.substr(2, separator - 2), {}, str.substr(separator + 1), {}, {});
+        }
+    }
+#if !defined(_WIN32)
+    if (!str.empty() && str.front() == '/')
+        str.erase(str.begin());
+#endif
     return lsp::data::uri("file", {}, {}, {}, {}, str, {}, {});
 }
 

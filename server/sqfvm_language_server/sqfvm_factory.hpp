@@ -28,7 +28,7 @@ namespace sqfvm::language_server {
                     std::move(physical_path),
                     std::move(virtual_path)
                 },
-                false
+                is_workspace_mapping
             );
         }
         void update_mapping(std::string physical_path, std::string virtual_path, bool is_workspace_mapping = false) {
@@ -36,6 +36,7 @@ namespace sqfvm::language_server {
                 auto& mapping = tuple.mapping;
                 if (mapping.physical == physical_path) {
                     mapping.virtual_ = std::move(virtual_path);
+                    tuple.is_workspace_mapping = is_workspace_mapping;
                     return;
                 }
             }

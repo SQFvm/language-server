@@ -10,7 +10,7 @@
 
 namespace sqfvm::language_server::analysis::sqf_ast::visitors {
     class scripted_visitor : public ast_visitor {
-        bool m_is_disabled;
+        bool m_is_disabled{false};
         std::optional<::sqf::runtime::instruction_set> m_start_script;
         std::optional<::sqf::runtime::instruction_set> m_enter_script;
         std::optional<::sqf::runtime::instruction_set> m_exit_script;

@@ -119,8 +119,8 @@ namespace {
     }
 
     t_diagnostic diag_type_missmatch_006(
-            uint64_t self_file_id,
             const uint64_t file_fk,
+            uint64_t self_file_id,
             const sqf::parser::sqf::bison::astnode &node,
             sqf::parser::sqf::bison::astkind expected_type) {
         std::string content{};
@@ -152,8 +152,8 @@ namespace {
     }
 
     t_diagnostic diag_type_missmatch_006(
-            uint64_t self_file_id,
             const uint64_t file_fk,
+            uint64_t self_file_id,
             const sqf::parser::sqf::bison::astnode &node,
             sqf::parser::sqf::bison::astkind expected_type_1,
             sqf::parser::sqf::bison::astkind expected_type_2) {
@@ -191,8 +191,8 @@ namespace {
     }
 
     t_diagnostic diag_cannot_determine_variable_from_expression_007(
-            uint64_t self_file_id,
             const uint64_t file_fk,
+            uint64_t self_file_id,
             const sqf::parser::sqf::bison::astnode &node,
             sqf::parser::sqf::bison::astkind expected_type) {
         std::string content{};
@@ -224,8 +224,8 @@ namespace {
     }
 
     t_diagnostic diag_cannot_determine_variable_from_expression_007(
-            uint64_t self_file_id,
             const uint64_t file_fk,
+            uint64_t self_file_id,
             const sqf::parser::sqf::bison::astnode &node,
             sqf::parser::sqf::bison::astkind expected_type_1,
             sqf::parser::sqf::bison::astkind expected_type_2) {
@@ -263,8 +263,8 @@ namespace {
     }
 
     t_diagnostic diag_needless_brackets_008(
-            uint64_t self_file_id,
             uint64_t file_fk,
+            uint64_t self_file_id,
             const sqf::parser::sqf::bison::astnode &left_parentheses,
             bool is_left) {
         return {
@@ -386,7 +386,8 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::enter
     switch (node.kind) {
         case ::sqf::parser::sqf::bison::astkind::CODE: {
             expression_handle_needless_parentheses(a, node, parent_nodes);
-            if (is_right_side_of_assignment(parent_nodes, node)) {
+            if (m_assignment_candidate.has_value()
+                && is_right_side_of_assignment(parent_nodes, node)) {
                 m_assignment_candidate->types = t_reference::type_flags::code;
                 m_assignment_candidate->id_pk = m_references.size() + 1;
                 m_references.push_back(*m_assignment_candidate);
@@ -424,7 +425,10 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::enter
             } else if (iequal(contents, "for")) {
                 // for being a unary operator, only the first child is relevant and always present.
                 // First child also always must be a string, otherwise pushing diagnostic 006 is required.
-                auto first_child = node.children.front();
+                if (node.children.empty()) {
+                    break;
+                }
+                const auto &first_child = node.children.front();
                 if (first_child.kind != ::sqf::parser::sqf::bison::astkind::STRING) {
                     m_diagnostics.push_back(diag_type_missmatch_006(
                             file_id_of(a, node),
@@ -548,7 +552,10 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a,
         const sqf::parser::sqf::bison::astnode &node) {
     // Call only has a right side argument
-    auto right_side = node.children.back();
+    if (node.children.empty()) {
+        return;
+    }
+    const auto &right_side = node.children.back();
     // Right side always must be a string
     if (right_side.kind == sqf::parser::sqf::bison::astkind::STRING) {
         auto reference = make_reference(a, right_side);
@@ -580,17 +587,28 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a,
         const sqf::parser::sqf::bison::astnode &node) {
     // Call may have a left side argument but always has a right side argument
-    auto right_side = node.children.back();
+    if (node.children.empty()) {
+        return;
+    }
+    const auto &right_side = node.children.back();
     // Right side may be an identifier or a code block, or another expression
     // (namely: namespace getVariable string). We do not care for code blocks
     // but do care for identifiers and expressions
-    std::optional<sqf::parser::sqf::bison::astnode> variable_node;
+    const sqf::parser::sqf::bison::astnode *variable_node = nullptr;
     if (right_side.kind == sqf::parser::sqf::bison::astkind::STRING) {
-        variable_node = {right_side};
+        variable_node = &right_side;
     } else if (right_side.kind == sqf::parser::sqf::bison::astkind::ARRAY) {
-        auto get_variable_right_side_array = right_side.children.front();
+        if (right_side.children.empty()) {
+            m_diagnostics.push_back(diag_type_missmatch_006(
+                    file_id_of(a, node),
+                    file_of(a).id_pk,
+                    right_side,
+                    ::sqf::parser::sqf::bison::astkind::STRING));
+            return;
+        }
+        const auto &get_variable_right_side_array = right_side.children.front();
         if (get_variable_right_side_array.kind == sqf::parser::sqf::bison::astkind::STRING) {
-            variable_node = {get_variable_right_side_array};
+            variable_node = &get_variable_right_side_array;
         } else if (get_variable_right_side_array.kind == sqf::parser::sqf::bison::astkind::IDENT) {
             m_diagnostics.push_back(diag_cannot_determine_variable_from_expression_007(
                     file_id_of(a, node),
@@ -619,8 +637,8 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                 ::sqf::parser::sqf::bison::astkind::STRING,
                 ::sqf::parser::sqf::bison::astkind::ARRAY));
     }
-    if (variable_node.has_value()) {
-        auto reference = make_reference(a, variable_node.value());
+    if (variable_node != nullptr) {
+        auto reference = make_reference(a, *variable_node);
         auto variable = get_or_create_variable(a, sqf_destringify(variable_node->token.contents));
         reference.variable_fk = variable.id_pk;
         reference.access = t_reference::access_flags::get;
@@ -632,15 +650,26 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a,
         const sqf::parser::sqf::bison::astnode &node) {
     // Call may have a left side argument but always has a right side argument
-    auto right_side = node.children.back();
+    if (node.children.empty()) {
+        return;
+    }
+    const auto &right_side = node.children.back();
     // Right side may be an identifier or a code block, or another expression
     // (namely: namespace getVariable string). We do not care for code blocks
     // but do care for identifiers and expressions
-    std::optional<sqf::parser::sqf::bison::astnode> variable_node;
+    const sqf::parser::sqf::bison::astnode *variable_node = nullptr;
     if (right_side.kind == sqf::parser::sqf::bison::astkind::ARRAY) {
-        auto set_variable_right_side_array = right_side.children.front();
+        if (right_side.children.empty()) {
+            m_diagnostics.push_back(diag_type_missmatch_006(
+                    file_id_of(a, node),
+                    file_of(a).id_pk,
+                    right_side,
+                    ::sqf::parser::sqf::bison::astkind::STRING));
+            return;
+        }
+        const auto &set_variable_right_side_array = right_side.children.front();
         if (set_variable_right_side_array.kind == sqf::parser::sqf::bison::astkind::STRING) {
-            variable_node = {set_variable_right_side_array};
+            variable_node = &set_variable_right_side_array;
         } else if (set_variable_right_side_array.kind == sqf::parser::sqf::bison::astkind::IDENT) {
             m_diagnostics.push_back(diag_cannot_determine_variable_from_expression_007(
                     file_id_of(a, node),
@@ -668,8 +697,8 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                 right_side,
                 ::sqf::parser::sqf::bison::astkind::STRING));
     }
-    if (variable_node.has_value()) {
-        auto reference = make_reference(a, variable_node.value());
+    if (variable_node != nullptr) {
+        auto reference = make_reference(a, *variable_node);
         auto destringified = sqf_destringify(variable_node->token.contents);
         auto variable = get_or_create_variable(a, destringified);
         reference.variable_fk = variable.id_pk;
@@ -687,6 +716,8 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
         return;
     auto &group_parent = parent_nodes[parent_nodes.size() - 1];
     auto &actual_parent = parent_nodes[parent_nodes.size() - 2];
+    if (group_parent->children.empty())
+        return;
     if (actual_parent->kind == sqf::parser::sqf::bison::astkind::EXP_GROUP) {
         auto &left_bracket = group_parent;
         auto &right_bracket = group_parent->children.back();
@@ -927,17 +958,28 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a,
         const sqf::parser::sqf::bison::astnode &node) {
     // params may have a left value and always has a right value
-    auto right_value = node.children.back();
+    if (node.children.empty()) {
+        return;
+    }
+    const auto &right_value = node.children.back();
     // Params right value is always an array but the array can contain a mix of strings and arrays, with
     // the nested arrays containing the string we are looking for at the start of the array.
-    std::vector<sqf::parser::sqf::bison::astnode> variable_nodes{};
+    std::vector<const sqf::parser::sqf::bison::astnode *> variable_nodes{};
     if (right_value.kind == sqf::parser::sqf::bison::astkind::ARRAY) {
         for (auto &child: right_value.children) {
             if (child.kind == sqf::parser::sqf::bison::astkind::STRING) {
-                variable_nodes.push_back(child);
+                variable_nodes.push_back(&child);
             } else if (child.kind == sqf::parser::sqf::bison::astkind::ARRAY) {
+                if (child.children.empty()) {
+                    m_diagnostics.push_back(diag_type_missmatch_006(
+                            file_id_of(a, node),
+                            file_of(a).id_pk,
+                            child,
+                            ::sqf::parser::sqf::bison::astkind::STRING));
+                    continue;
+                }
                 if (child.children.front().kind == sqf::parser::sqf::bison::astkind::STRING) {
-                    variable_nodes.push_back(child.children.front());
+                    variable_nodes.push_back(&child.children.front());
                 } else if (child.children.front().kind == sqf::parser::sqf::bison::astkind::IDENT) {
                     m_diagnostics.push_back(diag_cannot_determine_variable_from_expression_007(
                             file_id_of(a, node),
@@ -968,9 +1010,9 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
             }
         }
     }
-    for (auto &variable_node: variable_nodes) {
-        auto reference = make_reference(a, variable_node);
-        auto destringified = sqf_destringify(variable_node.token.contents);
+    for (const auto *variable_node: variable_nodes) {
+        auto reference = make_reference(a, *variable_node);
+        auto destringified = sqf_destringify(variable_node->token.contents);
         if (destringified.empty())
             continue; // empty strings are ignored in params
         auto variable = get_or_create_variable(a, destringified);
@@ -983,14 +1025,17 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
 void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expression_handling_of_private(
         sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &a,
         const sqf::parser::sqf::bison::astnode &node) {// private always has a right value and never a left value, so we can just take the first child
-    auto right_value = node.children.front();
-    std::vector<sqf::parser::sqf::bison::astnode> variable_nodes{};
+    if (node.children.empty()) {
+        return;
+    }
+    const auto &right_value = node.children.front();
+    std::vector<const sqf::parser::sqf::bison::astnode *> variable_nodes{};
     if (right_value.kind == sqf::parser::sqf::bison::astkind::STRING) {
-        variable_nodes.push_back(right_value);
+        variable_nodes.push_back(&right_value);
     } else if (right_value.kind == sqf::parser::sqf::bison::astkind::ARRAY) {
         for (auto &child: right_value.children) {
             if (child.kind == sqf::parser::sqf::bison::astkind::STRING) {
-                variable_nodes.push_back(child);
+                variable_nodes.push_back(&child);
             } else if (child.kind == sqf::parser::sqf::bison::astkind::IDENT) {
                 m_diagnostics.push_back(diag_cannot_determine_variable_from_expression_007(
                         file_id_of(a, node),
@@ -1020,10 +1065,10 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                 ::sqf::parser::sqf::bison::astkind::STRING,
                 ::sqf::parser::sqf::bison::astkind::ARRAY));
     }
-    for (auto &variable_node: variable_nodes) {
-        auto reference = make_reference(a, variable_node);
+    for (const auto *variable_node: variable_nodes) {
+        auto reference = make_reference(a, *variable_node);
         reference.is_declaration = true;
-        auto variable = get_or_create_variable(a, sqf_destringify(variable_node.token.contents));
+        auto variable = get_or_create_variable(a, sqf_destringify(variable_node->token.contents));
         reference.variable_fk = variable.id_pk;
         reference.types = database::tables::t_reference::type_flags::nil;
         reference.access = t_reference::access_flags::set;

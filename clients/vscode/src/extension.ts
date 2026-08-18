@@ -53,15 +53,10 @@ async function activateLanguageServer(context: vscode.ExtensionContext) {
     // Options to control the language client
     let clientOptions: languageClient.LanguageClientOptions = {
         // Register the server for plain text documents
-        documentSelector: [{language: "sqf"},{language: "sqc"}],
+        documentSelector: [{language: "sqf"}, {language: "cppext"}],
         synchronize: {
-            // Synchronize the setting section 'languageServerExample' to the server
+            // Synchronize SQF-VM settings. File watching is dynamically registered by the server.
             configurationSection: "sqfVmLanguageServer",
-            // Notify the server about file changes to '.clientrc files contain in the workspace
-            fileEvents: [
-                vscode.workspace.createFileSystemWatcher("**/.sqf"),
-                vscode.workspace.createFileSystemWatcher("**/.sqc"),
-            ]
         },
     }
 
@@ -98,5 +93,5 @@ export async function activate(context: vscode.ExtensionContext) {
 
 // this method is called when your extension is deactivated
 export async function deactivate(): Promise<void> {
-    client?.stop();
+    await client?.stop();
 }

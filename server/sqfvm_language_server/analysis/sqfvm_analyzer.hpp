@@ -9,6 +9,7 @@
 #include "file_analyzer.hpp"
 #include "../sqfvm_factory.hpp"
 #include <parser/preprocessor/default.h>
+#include <algorithm>
 
 
 namespace sqfvm::language_server::analysis {
@@ -51,15 +52,17 @@ namespace sqfvm::language_server::analysis {
             size_t length;
         };
 
-        [[nodiscard]] bool is_offset_in_macro(size_t offset) const {
-            if (m_offset_pairs.empty()) {
-                return false;
-            }
-            auto it = std::lower_bound(
+        [[nodiscard]] auto offset_pair_at_or_before(size_t offset) const {
+            auto it = std::upper_bound(
                     m_offset_pairs.begin(), m_offset_pairs.end(), offset,
-                    [](auto &pair, auto offset) {
-                        return pair.preprocessed_offset < offset;
+                    [](size_t value, const offset_pair &pair) {
+                        return value < pair.preprocessed_offset;
                     });
+            return it == m_offset_pairs.begin() ? m_offset_pairs.end() : std::prev(it);
+        }
+
+        [[nodiscard]] bool is_offset_in_macro(size_t offset) const {
+            auto it = offset_pair_at_or_before(offset);
             if (it == m_offset_pairs.end()) {
                 return false;
             }
@@ -68,7 +71,7 @@ namespace sqfvm::language_server::analysis {
                 if (next == m_offset_pairs.end()) {
                     return false;
                 }
-                if (next->preprocessed_offset > offset) {
+                if (next->kind == offset_pair::kind::end && offset < next->preprocessed_offset) {
                     return true;
                 }
             }
@@ -76,14 +79,7 @@ namespace sqfvm::language_server::analysis {
         }
 
         [[nodiscard]] std::optional<decoded_offset> decode_preprocessed_offset(size_t offset) const {
-            if (m_offset_pairs.empty()) {
-                return {};
-            }
-            auto it = std::lower_bound(
-                    m_offset_pairs.begin(), m_offset_pairs.end(), offset,
-                    [](auto &pair, auto offset) {
-                        return pair.preprocessed_offset < offset;
-                    });
+            auto it = offset_pair_at_or_before(offset);
             if (it == m_offset_pairs.end()) {
                 return {};
             }
@@ -93,13 +89,31 @@ namespace sqfvm::language_server::analysis {
                     // This is an error, technically, as a start pair must always be followed by an end pair
                     return {};
                 }
-                if (next->preprocessed_offset > offset) {
+                if (next->kind == offset_pair::kind::end && offset < next->preprocessed_offset) {
                     // we are in the middle of a macro, return full macro as result
                     return decoded_offset{it->raw, next->raw.offset - it->raw.offset};
                 }
+                return {};
             }
-            // we are after a macro, return the delta to the end of that macro
-            return decoded_offset{it->raw, 0};
+            // We are after a macro. Advance from its original end by the unchanged
+            // preprocessed text following it, preserving line and column changes.
+            auto resolved = it->raw;
+            const auto delta = offset - it->preprocessed_offset;
+            resolved.offset += delta;
+            if (it->preprocessed_offset <= m_preprocessed_text.size()
+                && offset <= m_preprocessed_text.size()) {
+                for (auto index = it->preprocessed_offset; index < offset; ++index) {
+                    if (m_preprocessed_text[index] == '\n') {
+                        ++resolved.line;
+                        resolved.column = 0;
+                    } else {
+                        ++resolved.column;
+                    }
+                }
+            } else {
+                resolved.column += delta;
+            }
+            return decoded_offset{resolved, 0};
         }
 
     public:

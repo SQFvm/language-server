@@ -7,6 +7,7 @@
 
 //
 #include "lspserver.hpp"
+#include "data/file_events.hpp"
 //
 
 
@@ -21,16 +22,18 @@
 
 namespace lsp {
     class server {
-
-        bool m_die;
-        void register_methods();
     public:
         jsonrpc m_rpc;
 
-        server() : m_rpc(std::cin, std::cout, jsonrpc::detach, jsonrpc::skip), m_die(false) {
+    private:
+        std::atomic_bool m_die{false};
+        void register_methods();
+
+    public:
+        server() : m_rpc(std::cin, std::cout, jsonrpc::detach, jsonrpc::skip) {
             register_methods();
         }
-        server(jsonrpc&& rpc) : m_rpc(std::move(rpc)), m_die(false) {
+        server(jsonrpc&& rpc) : m_rpc(std::move(rpc)) {
             register_methods();
         }
 
@@ -43,6 +46,8 @@ namespace lsp {
         virtual lsp::data::initialize_result on_initialize(const lsp::data::initialize_params &params) = 0;
 
         virtual void after_initialize(const lsp::data::initialize_params &params) { /* empty */ }
+
+        virtual void on_initialized() { /* empty */ }
 
         virtual void on_shutdown() = 0;
 
@@ -110,6 +115,10 @@ namespace lsp {
 
         virtual void on_workspace_didChangeConfiguration(
                 const lsp::data::did_change_configuration_params &params) {
+        }
+
+        virtual void on_workspace_didChangeWatchedFiles(
+                const lsp::data::did_change_watched_files_params &params) {
         }
 
     public:

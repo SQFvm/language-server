@@ -17,10 +17,6 @@
       "version>=": "3.53.3#1"
     },
     {
-      "name": "poco",
-      "version>=": "1.14.1#2"
-    },
-    {
       "name": "date",
       "version>=": "3.0.4"
     }
