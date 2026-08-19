@@ -12,12 +12,22 @@ void lsp::server::register_methods() {
                     auto params = data::initialize_params::from_json(msg.params.value());
                     auto res = on_initialize(params);
                     rpc.send({msg.id, res.to_json()});
-                    after_initialize(params);
+                    // Initialization already has a successful response at this point.
+                    // A post-initialize indexing failure must be logged, but replying
+                    // again with an error would violate JSON-RPC's one-response rule.
+                    try {
+                        after_initialize(params);
+                    } catch (const std::exception &e) {
+                        std::stringstream sstream;
+                        sstream << "post-initialize work failed with: '" << e.what() << "'.";
+                        window_logMessage(data::message_type::Log, sstream.str());
+                    }
                 }
                 catch (const std::exception &e) {
                     std::stringstream sstream;
                     sstream << "rpc call 'initialize' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -29,6 +39,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'initialized' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -41,7 +52,7 @@ void lsp::server::register_methods() {
                 kill();
             });
     m_rpc.register_method(
-            "textDocument/didOpen", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+            "textDocument/didOpen", [&](jsonrpc &, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::did_open_text_document_params::from_json(msg.params.value());
                     on_textDocument_didOpen(params);
@@ -50,10 +61,11 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/didOpen' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
-            "textDocument/didChange", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+            "textDocument/didChange", [&](jsonrpc &, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::did_change_text_document_params::from_json(msg.params.value());
                     on_textDocument_didChange(params);
@@ -62,10 +74,11 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/didChange' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
-            "textDocument/willSave", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+            "textDocument/willSave", [&](jsonrpc &, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::will_save_text_document_params::from_json(msg.params.value());
                     on_textDocument_willSave(params);
@@ -74,6 +87,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/willSave' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -87,10 +101,11 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/willSaveWaitUntil' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
-            "textDocument/didSave", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+            "textDocument/didSave", [&](jsonrpc &, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::did_save_text_document_params::from_json(msg.params.value());
                     on_textDocument_didSave(params);
@@ -99,10 +114,11 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/didSave' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
-            "textDocument/didClose", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+            "textDocument/didClose", [&](jsonrpc &, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::did_close_text_document_params::from_json(msg.params.value());
                     on_textDocument_didClose(params);
@@ -111,6 +127,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/didClose' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -124,6 +141,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/completion' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -137,6 +155,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/foldingRange' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -150,6 +169,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/documentColor' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -163,6 +183,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/definition' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -176,6 +197,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/references' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -189,6 +211,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/colorPresentation' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -202,6 +225,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/codeAction' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -215,6 +239,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/hover' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
@@ -228,10 +253,11 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'textDocument/inlayHint' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
-            "workspace/didChangeConfiguration", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+            "workspace/didChangeConfiguration", [&](jsonrpc &, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::did_change_configuration_params::from_json(msg.params.value());
                     on_workspace_didChangeConfiguration(params);
@@ -240,10 +266,11 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'workspace/didChangeConfiguration' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
     m_rpc.register_method(
-            "workspace/didChangeWatchedFiles", [&](jsonrpc &rpc, const jsonrpc::rpcmessage &msg) {
+            "workspace/didChangeWatchedFiles", [&](jsonrpc &, const jsonrpc::rpcmessage &msg) {
                 try {
                     auto params = data::did_change_watched_files_params::from_json(msg.params.value());
                     on_workspace_didChangeWatchedFiles(params);
@@ -252,6 +279,7 @@ void lsp::server::register_methods() {
                     std::stringstream sstream;
                     sstream << "rpc call 'workspace/didChangeWatchedFiles' failed with: '" << e.what() << "'.";
                     window_logMessage(data::message_type::Log, sstream.str());
+                    throw;
                 }
             });
 }

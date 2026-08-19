@@ -11,7 +11,7 @@
 using namespace std;
 
 
-int main(int argc, char **argv)
+int main()
 {
 #ifdef _WIN32
     // JSON-RPC is byte framed. Prevent CRT text-mode translation on the

@@ -98,6 +98,33 @@
                                 "type": "string",
                                 "description": "Case-insensitive qualified CfgFunctions name, for example TAG_fnc_main. Use with config."
                             },
+                            "cfgFunctionsBootstrap": {
+                                "type": "string",
+                                "enum": [
+                                    "none",
+                                    "declared"
+                                ],
+                                "enumDescriptions": [
+                                    "Preload functions and execute only the selected entry.",
+                                    "Additionally execute resolvable preStart, preInit, and postInit hooks in deterministic phase/declaration order. This is not a full Arma engine bootstrap."
+                                ],
+                                "description": "Controls the bounded CfgFunctions startup emulation used for config/function launches.",
+                                "default": "none"
+                            },
+                            "availableAddons": {
+                                "type": "array",
+                                "description": "CfgPatches class names considered available. When supplied, CfgFunctions requiredAddons are filtered deterministically; this does not load those addons.",
+                                "items": {
+                                    "type": "string",
+                                    "minLength": 1
+                                },
+                                "uniqueItems": true
+                            },
+                            "didJIP": {
+                                "type": "boolean",
+                                "description": "Value passed as didJIP to declared postInit hooks.",
+                                "default": false
+                            },
                             "cwd": {
                                 "type": "string",
                                 "description": "Mission or project root used for relative paths and automatic $PBOPREFIX$ mappings.",

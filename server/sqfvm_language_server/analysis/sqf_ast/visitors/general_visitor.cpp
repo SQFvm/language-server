@@ -12,6 +12,17 @@ using namespace sqfvm::language_server::database::tables;
 using namespace std::string_view_literals;
 
 namespace {
+    bool source_path_matches(
+            std::string_view source_path,
+            std::string_view expected_path) {
+        const auto normalized_source = std::filesystem::path(source_path).lexically_normal().string();
+        const auto normalized_expected = std::filesystem::path(expected_path).lexically_normal().string();
+#if defined(_WIN32)
+        return iequal(normalized_source, normalized_expected);
+#else
+        return normalized_source == normalized_expected;
+#endif
+    }
 
     t_diagnostic diag_private_variable_value_is_never_used_001(
             uint64_t self_file_id,
@@ -736,17 +747,20 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                 right_bracket,
                 false));
 
+        auto left_bracked_decoded = decode_preprocessed_offset(a, left_bracket->token.offset);
+        auto right_bracked_decoded = decode_preprocessed_offset(a, right_bracket.token.offset);
         if (file_id_of(a, *left_bracket) == file_of(a).id_pk
             && file_id_of(a, right_bracket) == file_of(a).id_pk
             && !is_offset_in_macro(a, left_bracket->token.offset)
             && !is_offset_in_macro(a, right_bracket.token.offset)
-            && !decode_preprocessed_offset(a, left_bracket->token.offset).has_value()
-            && !decode_preprocessed_offset(a, right_bracket.token.offset).has_value()) {
+            && (!left_bracked_decoded.has_value()
+                || source_path_matches(left_bracked_decoded->source_path, file_of(a).path))
+            && (!right_bracked_decoded.has_value()
+                || source_path_matches(right_bracked_decoded->source_path, file_of(a).path))) {
             code_action_tuple action{};
             action.code_action.kind = database::tables::t_code_action::quick_fix;
             action.code_action.identifier = "VV-008";
             action.code_action.text = "Remove needless brackets";
-            auto left_bracked_decoded = decode_preprocessed_offset(a, left_bracket->token.offset);
             auto left_start_line = (left_bracked_decoded.has_value()
                                     ? left_bracked_decoded.value().resolved.line
                                     : left_bracket->token.line) +
@@ -771,7 +785,6 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                                              .end_column = left_end_column,
                                              .content = "",
                                      });
-            auto right_bracked_decoded = decode_preprocessed_offset(a, right_bracket.token.offset);
             auto right_start_line = (right_bracked_decoded.has_value()
                                      ? right_bracked_decoded.value().resolved.line
                                      : right_bracket.token.line) +
@@ -900,17 +913,20 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                 right_bracket,
                 false));
 
+        auto left_bracked_decoded = decode_preprocessed_offset(a, left_bracket->token.offset);
+        auto right_bracked_decoded = decode_preprocessed_offset(a, right_bracket.token.offset);
         if (file_id_of(a, *left_bracket) == file_of(a).id_pk
             && file_id_of(a, right_bracket) == file_of(a).id_pk
             && !is_offset_in_macro(a, left_bracket->token.offset)
             && !is_offset_in_macro(a, right_bracket.token.offset)
-            && !decode_preprocessed_offset(a, left_bracket->token.offset).has_value()
-            && !decode_preprocessed_offset(a, right_bracket.token.offset).has_value()) {
+            && (!left_bracked_decoded.has_value()
+                || source_path_matches(left_bracked_decoded->source_path, file_of(a).path))
+            && (!right_bracked_decoded.has_value()
+                || source_path_matches(right_bracked_decoded->source_path, file_of(a).path))) {
             code_action_tuple action{};
             action.code_action.kind = database::tables::t_code_action::quick_fix;
             action.code_action.identifier = "VV-008";
             action.code_action.text = "Remove needless brackets";
-            auto left_bracked_decoded = decode_preprocessed_offset(a, left_bracket->token.offset);
             auto left_start_line = (left_bracked_decoded.has_value()
                                     ? left_bracked_decoded.value().resolved.line
                                     : left_bracket->token.line) +
@@ -935,7 +951,6 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
                                              .end_column = left_end_column,
                                              .content = "",
                                      });
-            auto right_bracked_decoded = decode_preprocessed_offset(a, right_bracket.token.offset);
             auto right_start_line = (right_bracked_decoded.has_value()
                                      ? right_bracked_decoded.value().resolved.line
                                      : right_bracket.token.line) +
@@ -1090,9 +1105,9 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::expre
 }
 
 void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::exit(
-        sqf_ast_analyzer &a,
+        sqf_ast_analyzer &,
         const ::sqf::parser::sqf::bison::astnode &node,
-        const std::vector<const ::sqf::parser::sqf::bison::astnode *> &parent_nodes) {
+        const std::vector<const ::sqf::parser::sqf::bison::astnode *> &) {
     switch (node.kind) {
         case ::sqf::parser::sqf::bison::astkind::CODE: {
             pop_scope();
@@ -1113,7 +1128,7 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::exit(
     }
 }
 
-void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::end(sqf_ast_analyzer &a) {
+void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::end(sqf_ast_analyzer &) {
     pop_scope();
     pop_namespace();
 }
@@ -1191,11 +1206,10 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::add_v
     // Actions are currently replaced as a unit when their source file is analysed. Avoid
     // attaching an action to an included file until that ownership is represented explicitly.
     // Macro-expanded text is also not safe to edit because the token may originate in a macro body.
+    const auto decoded = decode_preprocessed_offset(a, reference.offset);
     if (reference.file_fk != file_of(a).id_pk
         || is_offset_in_macro(a, reference.offset)
-        // Until preprocessor offset pairs carry complete include provenance, even
-        // tokens after a length-changing macro cannot be mapped back safely.
-        || decode_preprocessed_offset(a, reference.offset).has_value())
+        || (decoded.has_value() && !source_path_matches(decoded->source_path, file_of(a).path)))
         return;
 
     std::string replacement = variable.variable_name;
@@ -1213,10 +1227,14 @@ void sqfvm::language_server::analysis::sqf_ast::visitors::general_visitor::add_v
     action.changes.push_back({
             .operation = t_code_action_change::file_change,
             .path = file_of(a).path,
-            .start_line = reference.line == 0 ? 0 : reference.line + LINE_OFFSET,
-            .start_column = reference.column,
-            .end_line = reference.line == 0 ? 0 : reference.line + LINE_OFFSET,
-            .end_column = reference.column + reference.length,
+            .start_line = decoded.has_value()
+                          ? decoded->resolved.line + LINE_OFFSET
+                          : (reference.line == 0 ? 0 : reference.line + LINE_OFFSET),
+            .start_column = decoded.has_value() ? decoded->resolved.column : reference.column,
+            .end_line = decoded.has_value()
+                        ? decoded->resolved.line + LINE_OFFSET
+                        : (reference.line == 0 ? 0 : reference.line + LINE_OFFSET),
+            .end_column = (decoded.has_value() ? decoded->resolved.column : reference.column) + reference.length,
             .content = std::move(replacement),
     });
     m_code_actions.push_back(std::move(action));

@@ -390,6 +390,121 @@ class CfgFunctions {
         }
         session.disconnect();
     }
+
+    void cfg_functions_declared_bootstrap_uses_pbo_mapping_and_lifecycle_order(
+            temporary_project &project) {
+        const auto addon_root = std::filesystem::path("addons/lifecycle");
+        project.write(addon_root / "$PBOPREFIX$.txt", "x\\test\\lifecycle\r\n");
+        const auto config = project.write(addon_root / "config.cpp", R"(
+class CfgPatches {
+    class Test_Lifecycle {
+        requiredAddons[] = {"A3_Data_F"};
+    };
+};
+class CfgFunctions {
+    class TAG {
+        class Lifecycle {
+            file = "x/test/lifecycle/functions";
+            class beforeConfig { preStart = 1; };
+            class beforeMission { preInit = 1; };
+            class afterMission { postInit = 1; };
+            class main {};
+        };
+    };
+};
+)");
+        project.write(addon_root / "functions/fn_beforeConfig.sqf", R"(
+if ((_this select 0) != "preStart") then { exitcode__ 20; };
+bootstrapValue = 1;
+)");
+        project.write(addon_root / "functions/fn_beforeMission.sqf", R"(
+if ((_this select 0) != "preInit") then { exitcode__ 21; };
+bootstrapValue = bootstrapValue * 10 + 2;
+)");
+        project.write(addon_root / "functions/fn_afterMission.sqf", R"(
+if ((_this select 0) != "postInit") then { exitcode__ 22; };
+if (_this select 1) then { exitcode__ 23; };
+bootstrapValue = bootstrapValue * 10 + 3;
+)");
+        project.write(addon_root / "functions/fn_main.sqf", R"(
+if (bootstrapValue != 123) then { exitcode__ 24; };
+)");
+
+        dap_session session;
+        session.initialize();
+        session.request("launch", {
+                {"config", config.string()},
+                {"function", "TAG_fnc_main"},
+                {"cwd", project.root().string()},
+                {"cfgFunctionsBootstrap", "declared"},
+                {"availableAddons", json::array({"A3_Data_F"})},
+                {"didJIP", false},
+                {"stopOnEntry", false},
+                {"noDebug", true},
+        });
+        session.wait_for_event("initialized");
+        session.wait_for_response(session.request("configurationDone"));
+
+        std::optional<int> exit_code;
+        while (true) {
+            const auto message = session.next_message();
+            if (message.value("type", "") == "event" && message.value("event", "") == "stopped")
+                throw std::runtime_error("declared CfgFunctions bootstrap stopped: " + message.dump());
+            if (message.value("type", "") == "event" && message.value("event", "") == "exited")
+                exit_code = message["body"].value("exitCode", -1);
+            if (message.value("type", "") == "event" && message.value("event", "") == "terminated")
+                break;
+        }
+        if (exit_code != std::optional<int>{0})
+            throw std::runtime_error("declared CfgFunctions bootstrap failed with exit code "
+                                     + (exit_code.has_value() ? std::to_string(*exit_code) : "<missing>"));
+        session.disconnect();
+    }
+
+    void cfg_functions_dependency_filter_rejects_an_unavailable_selected_entry(
+            temporary_project &project) {
+        const auto addon_root = std::filesystem::path("addons/dependencies");
+        project.write(addon_root / "$PBOPREFIX$", "x/test/dependencies");
+        const auto config = project.write(addon_root / "config.cpp", R"(
+class CfgPatches {
+    class Test_Dependencies {
+        requiredAddons[] = {"A3_Data_F"};
+    };
+};
+class CfgFunctions {
+    class TAG {
+        class DependencyBound {
+            file = "x/test/dependencies/functions";
+            requiredAddons[] = {"CBA_Main"};
+            class main {};
+        };
+    };
+};
+)");
+        project.write(addon_root / "functions/fn_main.sqf", "private _loaded = true;");
+
+        dap_session session;
+        session.initialize();
+        const auto launch = session.request("launch", {
+                {"config", config.string()},
+                {"function", "TAG_fnc_main"},
+                {"cwd", project.root().string()},
+                {"availableAddons", json::array()},
+                {"stopOnEntry", false},
+                {"noDebug", true},
+        });
+        const auto response = session.wait_for([&](const json &message) {
+            return message.value("type", "") == "response"
+                   && message.value("request_seq", 0) == launch;
+        });
+        if (response.value("success", true))
+            throw std::runtime_error("launch accepted a selected function with an unavailable dependency");
+        if (response.value("message", "").find("CBA_Main") == std::string::npos)
+            throw std::runtime_error("dependency failure did not identify the unavailable addon: "
+                                     + response.dump());
+        session.wait_for_event("terminated");
+        session.disconnect();
+    }
 }
 
 int main() {
@@ -412,6 +527,12 @@ int main() {
         run("immediate disconnect", [&] { immediate_disconnect_does_not_hang(infinite_program); });
         run("direct include", [&] { direct_sqf_relative_include_is_resolved(project); });
         run("CfgFunctions launch", [&] { cfg_functions_launch_preloads_code(project); });
+        run("CfgFunctions declared bootstrap", [&] {
+            cfg_functions_declared_bootstrap_uses_pbo_mapping_and_lifecycle_order(project);
+        });
+        run("CfgFunctions dependency filtering", [&] {
+            cfg_functions_dependency_filter_rejects_an_unavailable_selected_entry(project);
+        });
         return 0;
     } catch (const std::exception &error) {
         std::cerr << "DAP integration regression failed: " << error.what() << '\n';

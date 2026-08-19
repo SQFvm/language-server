@@ -46,17 +46,35 @@ public:
         std::string method;
         std::optional<nlohmann::json> result;
         std::optional<nlohmann::json> params;
+        std::optional<nlohmann::json> error;
 
-        [[maybe_unused]] rpcmessage() : protocol_version("2.0"), id({}), method({}), result(), params() {}
+        [[maybe_unused]] rpcmessage()
+                : protocol_version("2.0"), id({}), method({}), result(), params(), error() {}
 
         [[maybe_unused]] rpcmessage(std::optional<size_t> id, std::string method)
-                : protocol_version("2.0"), id(id), method(std::move(method)), result(), params() {}
+                : protocol_version("2.0"), id(id), method(std::move(method)), result(), params(), error() {}
 
         [[maybe_unused]] rpcmessage(std::optional<size_t> id, std::string method, nlohmann::json params)
-                : protocol_version("2.0"), id(id), method(std::move(method)), result(), params(std::move(params)) {}
+                : protocol_version("2.0"), id(id), method(std::move(method)), result(), params(std::move(params)), error() {}
 
         [[maybe_unused]] rpcmessage(std::optional<size_t> id, nlohmann::json result)
-                : protocol_version("2.0"), id(id), method({}), result(std::move(result)), params() {}
+                : protocol_version("2.0"), id(id), method({}), result(std::move(result)), params(), error() {}
+
+        [[nodiscard]] static rpcmessage error_response(
+                std::optional<size_t> id,
+                std::int64_t code,
+                std::string message,
+                std::optional<nlohmann::json> data = std::nullopt) {
+            rpcmessage response;
+            response.id = id;
+            response.error = nlohmann::json{
+                    {"code", code},
+                    {"message", std::move(message)},
+            };
+            if (data.has_value())
+                (*response.error)["data"] = std::move(*data);
+            return response;
+        }
 
         [[nodiscard]] nlohmann::json serialize() const {
             nlohmann::json res = {{"jsonrpc", protocol_version}};
@@ -65,6 +83,9 @@ public:
             }
             if (params.has_value()) {
                 res["params"] = *params;
+            }
+            if (error.has_value()) {
+                res["error"] = *error;
             }
             if (id.has_value()) {
                 res["id"] = id.value();
@@ -95,6 +116,7 @@ public:
             res.method = json.contains("method") ? json["method"].get<std::string>() : std::string();
             res.result = json.contains("result") ? json["result"] : std::optional<nlohmann::json>{};
             res.params = json.contains("params") ? json["params"] : std::optional<nlohmann::json>{};
+            res.error = json.contains("error") ? json["error"] : std::optional<nlohmann::json>{};
             return res;
         }
     };
@@ -124,6 +146,7 @@ public:
     };
 
     using mthd = std::function<void(jsonrpc &jsonrpc, const rpcmessage &msg)>;
+    using response_handler = std::function<void(const rpcmessage &msg)>;
 
 private:
     struct shared_state {
@@ -151,6 +174,9 @@ private:
         std::queue<rpcframe> qout;
         bool write_stopping = false;
         std::exception_ptr write_error;
+
+        std::mutex response_mutex;
+        std::unordered_map<size_t, response_handler> response_handlers;
     };
 
     enum class line_read_result {
@@ -219,11 +245,63 @@ public:
             m_state->qin.pop();
         }
 
-        const auto iter = m_methods.find(frame.message.method);
-        if (iter == m_methods.end()) {
+        // Responses to server-initiated requests have no method and must not be
+        // treated as unknown client requests (which would create an error loop).
+        if (frame.message.method.empty()
+            && (frame.message.result.has_value() || frame.message.error.has_value())) {
+            response_handler handler;
+            if (frame.message.id.has_value()) {
+                std::lock_guard response_lock(m_state->response_mutex);
+                auto pending = m_state->response_handlers.find(*frame.message.id);
+                if (pending != m_state->response_handlers.end()) {
+                    handler = std::move(pending->second);
+                    m_state->response_handlers.erase(pending);
+                }
+            }
+            if (handler) {
+                try {
+                    handler(frame.message);
+                } catch (...) {
+                    // A response callback is local bookkeeping and must not bring
+                    // down the transport after the peer already completed its request.
+                }
+            }
             return true;
         }
-        iter->second(*this, frame.message);
+
+        const auto iter = m_methods.find(frame.message.method);
+        if (iter == m_methods.end()) {
+            if (frame.message.id.has_value()) {
+                send(rpcmessage::error_response(
+                        frame.message.id,
+                        -32601,
+                        "Method not found",
+                        nlohmann::json{{"method", frame.message.method}}));
+            }
+            return true;
+        }
+        try {
+            iter->second(*this, frame.message);
+        } catch (const std::exception &exception) {
+            if (frame.message.id.has_value()) {
+                send(rpcmessage::error_response(
+                        frame.message.id,
+                        -32603,
+                        "Internal error",
+                        nlohmann::json{
+                                {"method", frame.message.method},
+                                {"exception", exception.what()},
+                        }));
+            }
+        } catch (...) {
+            if (frame.message.id.has_value()) {
+                send(rpcmessage::error_response(
+                        frame.message.id,
+                        -32603,
+                        "Internal error",
+                        nlohmann::json{{"method", frame.message.method}}));
+            }
+        }
         return true;
     }
 
@@ -275,6 +353,25 @@ public:
             m_state->qout.push(std::move(frame));
         }
         m_state->write_cv.notify_one();
+    }
+
+    size_t send_request(
+            std::string method,
+            nlohmann::json params,
+            response_handler handler) {
+        const auto id = next_request_id();
+        {
+            std::lock_guard response_lock(m_state->response_mutex);
+            m_state->response_handlers.emplace(id, std::move(handler));
+        }
+        try {
+            send({id, std::move(method), std::move(params)});
+        } catch (...) {
+            std::lock_guard response_lock(m_state->response_mutex);
+            m_state->response_handlers.erase(id);
+            throw;
+        }
+        return id;
     }
 
 private:

@@ -7,21 +7,33 @@
 #include <runtime/runtime.h>
 #include <runtime/fileio.h>
 #include <functional>
+#include <filesystem>
 #include <memory>
+#include <optional>
 #include <vector>
 
 namespace sqfvm::language_server {
     class language_server;
     class sqfvm_factory {
+    public:
+        using file_overlay_provider =
+                std::function<std::optional<std::string>(const std::filesystem::path &)>;
+
+    private:
         struct mapping_tuple {
             sqf::runtime::fileio::pathinfo mapping;
             bool is_workspace_mapping;
         };
         std::vector<mapping_tuple> m_mappings;
         language_server* m_language_server;
+        file_overlay_provider m_file_overlay_provider;
         void log_to_window(const LogMessageBase &base) const;
     public:
         explicit sqfvm_factory(language_server* ls) : m_language_server(ls) {}
+
+        void set_file_overlay_provider(file_overlay_provider provider) {
+            m_file_overlay_provider = std::move(provider);
+        }
         void add_mapping(std::string physical_path, std::string virtual_path, bool is_workspace_mapping = false) {
             m_mappings.emplace_back(
                 sqf::runtime::fileio::pathinfo{
@@ -79,7 +91,8 @@ namespace sqfvm::language_server {
         [[nodiscard]] std::shared_ptr<sqf::runtime::runtime> create(
                 const std::function<void(const sqfvm::language_server::database::tables::t_diagnostic &)>& log,
                 database::context &context,
-                const std::shared_ptr<analysis::slspp_context>& slspp
+                const std::shared_ptr<analysis::slspp_context>& slspp,
+                std::function<void(const std::filesystem::path &)> overlay_observer = {}
         ) const;
     };
 }

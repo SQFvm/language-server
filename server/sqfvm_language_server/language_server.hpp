@@ -13,6 +13,7 @@
 #include <memory>
 #include <sstream>
 #include <functional>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -37,6 +38,11 @@ namespace sqfvm::language_server {
         mutable std::mutex m_document_mutex;
         sqfvm_factory m_sqfvm_factory;
         std::vector<std::filesystem::path> m_ignored_paths;
+        std::vector<std::filesystem::path> m_workspace_paths;
+        std::atomic<bool> m_workspace_scan_pending{false};
+        std::mutex m_workspace_progress_mutex;
+        bool m_workspace_progress_started{false};
+        bool m_workspace_progress_finished{false};
         std::mutex m_analyze_mutex;
         analysis_scheduler m_analysis_scheduler;
 
@@ -59,7 +65,9 @@ namespace sqfvm::language_server {
 
         bool delete_file(const std::filesystem::path &file);
 
-        void delete_file(database::tables::t_file file);
+        void delete_file(
+                database::tables::t_file file,
+                std::optional<analysis_scheduler::generation_t> generation = std::nullopt);
 
         void mark_related_files_as_outdated(const sqfvm::language_server::database::tables::t_file &file);
 
@@ -76,6 +84,12 @@ namespace sqfvm::language_server {
                 std::optional<analysis_scheduler::generation_t> generation = std::nullopt);
 
         void run_scheduled_analysis(analysis_scheduler::generation_t generation) noexcept;
+
+        [[nodiscard]] bool scan_workspace(analysis_scheduler::generation_t generation);
+
+        void request_workspace_progress();
+
+        void finish_workspace_progress(std::string message);
 
         void schedule_analysis();
 
@@ -98,6 +112,10 @@ namespace sqfvm::language_server {
                 const ::sqfvm::language_server::database::tables::t_file &file,
                 std::string contents,
                 bool is_external = false);
+
+        void set_analysis_overlay_marker(
+                const ::sqfvm::language_server::database::tables::t_file &file,
+                bool used_overlay);
 
         void debug_print_sqfvm_vpath_start_parameters();
 

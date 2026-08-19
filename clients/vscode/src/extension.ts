@@ -83,7 +83,14 @@ async function activateLanguageServer(context: vscode.ExtensionContext) {
     // Options to control the language client
     let clientOptions: languageClient.LanguageClientOptions = {
         // Register the server for plain text documents
-        documentSelector: [{language: "sqf"}, {language: "cppext"}],
+        documentSelector: [
+            {language: "sqf"},
+            {language: "cppext"},
+            // Include fragments are parsed in the context of their owning SQF or
+            // Arma config translation unit. Forward their unsaved text without
+            // assigning one standalone grammar/parser to every header.
+            {scheme: "file", pattern: "**/*.{inc,h,hh,hpp}"},
+        ],
         synchronize: {
             // Synchronize SQF-VM settings. File watching is dynamically registered by the server.
             configurationSection: "sqfVmLanguageServer",

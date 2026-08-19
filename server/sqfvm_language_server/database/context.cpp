@@ -3,6 +3,8 @@
 //
 #include "context.hpp"
 
+#include <algorithm>
+#include <limits>
 #include <utility>
 #include "../util.hpp"
 
@@ -26,9 +28,14 @@ void sqfvm::language_server::database::context::db_clear() {
 std::optional<t_file> sqfvm::language_server::database::context::db_get_file_from_path(
         std::filesystem::path path,
         bool create_if_not_exists) {
-    auto orm = storage();
+    auto &orm = storage();
     path = path.lexically_normal();
+#if defined(_WIN32)
+    auto files = orm.get_all<t_file>(
+            where((c(&t_file::path) == path.string()).collate_nocase()));
+#else
     auto files = orm.get_all<t_file>(where(c(&t_file::path) == path.string()));
+#endif
     t_file file;
     if (files.empty()) {
         if (!create_if_not_exists)
@@ -146,11 +153,17 @@ std::pair<context::operations::success_t, std::optional<t_file>> context::operat
         context &self,
         const context::operations::errlogfnc_t &fnc,
         std::filesystem::path fpath) {
+    fpath = fpath.lexically_normal();
     return log_on_error_or_pair<std::optional<t_file>>(
             fnc,
             [&]() -> std::optional<t_file> {
-                auto orm = self.storage();
+                auto &orm = self.storage();
+#if defined(_WIN32)
+                auto files = orm.get_all<t_file>(
+                        where((c(&t_file::path) == fpath.string()).collate_nocase()));
+#else
                 auto files = orm.get_all<t_file>(where(c(&t_file::path) == fpath.string()));
+#endif
                 if (files.empty())
                     return std::nullopt;
                 return files.front();
@@ -348,6 +361,50 @@ context::operations::success_t context::operations::insert(
             }, [&](auto &sstream) {
                 sstream << "insert(\n"
                         << "    file_history: " << to_json(file_history) << "\n"
+                        << ")";
+            });
+}
+
+std::pair<context::operations::success_t, context::operations::cfg_function_completion_result>
+context::operations::find_cfg_function_completion_variables(
+        context &self,
+        const context::operations::errlogfnc_t &fnc,
+        std::size_t limit_count) {
+    return log_on_error_or_pair<cfg_function_completion_result>(
+            fnc,
+            [&]() -> cfg_function_completion_result {
+                if (limit_count == 0)
+                    return {};
+
+                auto &orm = self.storage();
+                const auto maximum_sqlite_limit = static_cast<std::size_t>(std::numeric_limits<int>::max() - 1);
+                const auto bounded_limit = std::min(limit_count, maximum_sqlite_limit);
+                auto variables = orm.select(
+                        object<t_variable>(),
+                        inner_join<t_reference>(on(
+                                c(&t_reference::variable_fk) == c(&t_variable::id_pk))),
+                        inner_join<t_file>(on(
+                                c(&t_file::id_pk) == c(&t_reference::source_file_fk))),
+                        where(c(&t_file::is_deleted) == false
+                              and (like(&t_file::path, "%.cpp")
+                                   or like(&t_file::path, "%.ext"))
+                              and c(&t_reference::is_declaration) == true
+                              and c(&t_reference::access) == t_reference::access_flags::set
+                              and c(&t_reference::types) == t_reference::type_flags::code),
+                        group_by(&t_variable::id_pk),
+                        order_by(&t_variable::variable_name),
+                        limit(static_cast<int>(bounded_limit + 1)));
+
+                cfg_function_completion_result result;
+                result.is_incomplete = variables.size() > bounded_limit;
+                if (result.is_incomplete)
+                    variables.resize(bounded_limit);
+                result.variables = std::move(variables);
+                return result;
+            },
+            [&](auto &sstream) {
+                sstream << "find_cfg_function_completion_variables(\n"
+                        << "    limit: " << limit_count << "\n"
                         << ")";
             });
 }

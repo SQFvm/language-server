@@ -356,11 +356,11 @@ void sqfvm::language_server::analysis::config_ast::config_ast_analyzer::macro_re
         ::sqf::parser::preprocessor::impl_default::macro_resolved_data orig_end,
         size_t pp_start,
         size_t pp_end,
-        sqf::runtime::runtime &runtime,
-        sqf::runtime::parser::preprocessor::context &local_fileinfo,
+        sqf::runtime::runtime &,
+        sqf::runtime::parser::preprocessor::context &,
         sqf::runtime::parser::preprocessor::context &original_fileinfo,
-        const sqf::runtime::parser::macro &m,
-        const std::unordered_map<std::string, std::string> &param_map) {
+        const sqf::runtime::parser::macro &,
+        const std::unordered_map<std::string, std::string> &) {
     m_hover_tuples.emplace_back(
             original_fileinfo.path.physical,
             orig_start.offset,

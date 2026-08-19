@@ -2,7 +2,11 @@
 
 #include <runtime/logging.h>
 
+#include <algorithm>
 #include <cstdlib>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <string>
 
@@ -133,6 +137,32 @@ class CfgFunctions {
                 "uppercase extension was not preserved in the logical path");
     }
 
+    void invalid_header_types_have_a_safe_default_fix() {
+        using namespace sqfvm::language_server::arma;
+        test_logger logger;
+        auto catalog = parse_cfg_functions(
+                logger,
+                R"(
+class CfgFunctions {
+    class TAG {
+        class Category {
+            class broken { headerType = 2; };
+        };
+    };
+};
+)",
+                "C:/mission/description.ext",
+                config_source_kind::mission);
+        require(catalog.has_value(), "invalid headerType config did not parse: " + logger.last_message);
+        require(catalog->issues.size() == 1
+                && catalog->issues.front().kind == cfg_functions_issue_kind::invalid_header_type,
+                "invalid headerType did not produce its dedicated issue");
+        require(catalog->issues.front().replacement == std::optional<std::string>{"0"},
+                "invalid headerType does not offer the safe default replacement");
+        require(!catalog->functions.front().header_type.has_value(),
+                "invalid headerType leaked into project metadata");
+    }
+
     void mission_quick_fix_paths_cannot_escape_the_mission() {
         using namespace sqfvm::language_server::arma;
         cfg_functions_catalog catalog{
@@ -186,6 +216,105 @@ class Wrapper {
         require(catalog->functions.empty(), "nested CfgFunctions was incorrectly indexed as the root registry");
     }
 
+    void inheritance_and_project_metadata_are_resolved() {
+        using namespace sqfvm::language_server::arma;
+        test_logger logger;
+        auto catalog = parse_cfg_functions(
+                logger,
+                R"(
+class CfgPatches {
+    class BasePatch {
+        requiredVersion = 2.14;
+        requiredAddons[] = {"A3_Data_F"};
+        units[] = {"TAG_Unit"};
+    };
+    class ChildPatch : BasePatch {
+        addonRootClass = "BasePatch";
+        requiredAddons[] += {"CBA_Main"};
+        weapons[] = {"TAG_Weapon"};
+        skipWhenMissingDependencies = 1;
+    };
+};
+class CfgFunctions {
+    class BaseTag {
+        tag = "BASE";
+        class BaseCategory {
+            file = "x/project/base";
+            requiredAddons[] = {"A3_Data_F"};
+            class inherited {
+                preInit = 1;
+                headerType = -1;
+            };
+        };
+    };
+    class ProjectTag : BaseTag {
+        tag = "TAG";
+        class DerivedCategory : BaseCategory {
+            file = "x/project/derived";
+            requiredAddons[] += {"CBA_Main"};
+            class inherited : inherited {
+                postInit = 1;
+                preStart = 1;
+                recompile = 1;
+            };
+        };
+    };
+};
+)",
+                "C:/addon/config.cpp",
+                config_source_kind::addon);
+        require(catalog.has_value(), "inherited project config did not parse: " + logger.last_message);
+
+        const auto function = std::find_if(catalog->functions.begin(), catalog->functions.end(), [](const auto &entry) {
+            return entry.qualified_name == "TAG_fnc_inherited";
+        });
+        require(function != catalog->functions.end(), "derived CfgFunctions entry was not discovered");
+        require(function->script_path == "x/project/derived/fn_inherited.sqf",
+                "derived category file did not override its inherited path");
+        require(function->required_addons == std::vector<std::string>({"A3_Data_F", "CBA_Main"}),
+                "inherited and appended category dependencies were not combined");
+        require(function->pre_init && function->post_init && function->pre_start && function->recompile,
+                "lifecycle metadata was not inherited and overlaid");
+        require(function->header_type == std::optional<int>{-1}, "headerType metadata was not inherited");
+
+        const auto patch = std::find_if(catalog->patches.begin(), catalog->patches.end(), [](const auto &entry) {
+            return entry.name == "ChildPatch";
+        });
+        require(patch != catalog->patches.end(), "derived CfgPatches entry was not discovered");
+        require(patch->required_version == std::optional<double>{2.14},
+                "requiredVersion was not inherited");
+        require(patch->required_addons == std::vector<std::string>({"A3_Data_F", "CBA_Main"}),
+                "CfgPatches requiredAddons inheritance/append was lost");
+        require(patch->units == std::vector<std::string>({"TAG_Unit"})
+                && patch->weapons == std::vector<std::string>({"TAG_Weapon"}),
+                "CfgPatches content metadata was not preserved");
+        require(patch->addon_root_class == std::optional<std::string>{"BasePatch"}
+                && patch->skip_when_missing_dependencies,
+                "CfgPatches root/skip metadata was not preserved");
+    }
+
+    void pbo_virtual_root_is_discovered_within_the_project_boundary() {
+        using namespace sqfvm::language_server::arma;
+        const auto root = std::filesystem::temp_directory_path()
+                          / ("sqfvm-cfg-pbo-"
+                             + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        const auto addon = root / "addons" / "test_addon";
+        const auto config = addon / "config" / "config.cpp";
+        std::filesystem::create_directories(config.parent_path());
+        std::ofstream(addon / "$PBOPREFIX$.txt", std::ios::binary) << "x\\project\\addons\\test_addon\r\n";
+        std::ofstream(config, std::ios::binary) << "class CfgFunctions {};";
+
+        const auto mapping = find_pbo_virtual_mapping(config, root);
+        require(mapping.has_value(), "PBO prefix marker above config.cpp was not found");
+        require(mapping->physical_root.lexically_normal() == addon.lexically_normal(),
+                "PBO mapping used the marker file instead of its addon root");
+        require(mapping->virtual_root == "x/project/addons/test_addon",
+                "PBO virtual namespace was not normalized");
+
+        std::error_code ignored;
+        std::filesystem::remove_all(root, ignored);
+    }
+
     void invalid_config_is_rejected_by_the_shared_parser() {
         test_logger logger;
         auto catalog = sqfvm::language_server::arma::parse_cfg_functions(
@@ -203,8 +332,11 @@ int main() {
     overrides_are_order_independent();
     addon_requirements_and_extensions_are_checked();
     extension_checks_are_case_insensitive();
+    invalid_header_types_have_a_safe_default_fix();
     mission_quick_fix_paths_cannot_escape_the_mission();
     nested_cfg_functions_is_not_the_global_registry();
+    inheritance_and_project_metadata_are_resolved();
+    pbo_virtual_root_is_discovered_within_the_project_boundary();
     invalid_config_is_rejected_by_the_shared_parser();
     return 0;
 }

@@ -70,6 +70,11 @@ namespace sqfvm::language_server {
             return m_generation.fetch_add(1, std::memory_order_acq_rel) + 1;
         }
 
+        [[nodiscard]] generation_t current_generation() const {
+            std::lock_guard lock(m_mutex);
+            return m_generation.load(std::memory_order_acquire);
+        }
+
         // Makes an already prepared generation the sole pending request. A stale
         // generation is ignored because a newer caller is responsible for enqueueing.
         void schedule(generation_t generation) {

@@ -64,7 +64,7 @@ namespace {
 
 }
 
-void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::start(config_ast_analyzer &a) {
+void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::start(config_ast_analyzer &) {
     m_variables.clear();
     m_references.clear();
     m_diagnostics.clear();
@@ -73,14 +73,14 @@ void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::st
 }
 
 void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::enter(
-        config_ast_analyzer &a,
-        const ::sqf::parser::config::bison::astnode &node,
-        const std::vector<const ::sqf::parser::config::bison::astnode *> &parent_nodes) {
+        config_ast_analyzer &,
+        const ::sqf::parser::config::bison::astnode &,
+        const std::vector<const ::sqf::parser::config::bison::astnode *> &) {
 }
 void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::exit(
-        config_ast_analyzer &a,
-        const ::sqf::parser::config::bison::astnode &node,
-        const std::vector<const ::sqf::parser::config::bison::astnode *> &parent_nodes) {
+        config_ast_analyzer &,
+        const ::sqf::parser::config::bison::astnode &,
+        const std::vector<const ::sqf::parser::config::bison::astnode *> &) {
 }
 
 void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::end(config_ast_analyzer &a) {
@@ -99,9 +99,18 @@ void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::en
 
     for (const auto &issue: catalog.issues) {
         const auto issue_file_id = file_id_for(issue.range.path);
-        const auto code = issue.kind == arma::cfg_functions_issue_kind::addon_category_file_required
-                          ? "CFGF-002"
-                          : "CFGF-003";
+        const char *code = "";
+        switch (issue.kind) {
+            case arma::cfg_functions_issue_kind::addon_category_file_required:
+                code = "CFGF-002";
+                break;
+            case arma::cfg_functions_issue_kind::unsupported_extension:
+                code = "CFGF-003";
+                break;
+            case arma::cfg_functions_issue_kind::invalid_header_type:
+                code = "CFGF-004";
+                break;
+        }
         m_diagnostics.push_back({
                 .file_fk = issue_file_id,
                 .source_file_fk = source_file_id,
@@ -130,7 +139,9 @@ void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::en
         code_action_tuple action{};
         action.code_action.kind = t_code_action::quick_fix;
         action.code_action.identifier = code;
-        action.code_action.text = "Use the supported CfgFunctions extension '.sqf'";
+        action.code_action.text = issue.kind == arma::cfg_functions_issue_kind::invalid_header_type
+                                  ? "Use the default CfgFunctions header type"
+                                  : "Use the supported CfgFunctions extension '.sqf'";
         action.changes.push_back({
                 .operation = t_code_action_change::file_change,
                 .path = issue.range.path.string(),
@@ -249,6 +260,6 @@ void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::en
 }
 
 void sqfvm::language_server::analysis::config_ast::visitors::general_visitor::analyze(
-        sqfvm::language_server::analysis::config_ast::config_ast_analyzer &config_ast_analyzer,
-        const sqfvm::language_server::database::context &context) {
+        sqfvm::language_server::analysis::config_ast::config_ast_analyzer &,
+        const sqfvm::language_server::database::context &) {
 }

@@ -3,7 +3,10 @@
 #define SQFVM_LANGUAGE_SERVER_DATABASE_CONTEXT_HPP
 
 #include <filesystem>
+#include <cstddef>
+#include <stdexcept>
 #include <utility>
+#include <vector>
 #include <sqlite_orm/sqlite_orm.h>
 #include "tables/t_code_action.h"
 #include "tables/t_code_action_change.h"
@@ -21,10 +24,10 @@ namespace sqfvm::language_server::database {
     namespace internal {
         struct t_db_generation {
             static constexpr const char *table_name = "tDbGeneration";
-            // Generation 12 rebuilds legacy caches that could contain separate
-            // rows (and split references) for identifiers differing only by case.
-            // Adding a NOCASE index alone cannot safely merge that historical data.
-            static const int expected_generation = 12;
+            // Generation 13 also rebuilds Windows caches that could contain the
+            // same physical file more than once under differently-cased paths.
+            // Adding a NOCASE unique index alone cannot merge those relationships.
+            static const int expected_generation = 13;
             int id_pk;
             int generation;
         };
@@ -37,7 +40,13 @@ namespace sqfvm::language_server::database {
                     path,
                     // sqlite_orm synchronizes db_objects in reverse tuple order. Keep
                     // indexes before tables so fresh databases create target tables first.
-                    make_index("idx_tFile_path", &t_file::path),
+#if defined(_WIN32)
+                    make_unique_index(
+                            "idx_tFile_path",
+                            indexed_column(&t_file::path).collate("NOCASE")),
+#else
+                    make_unique_index("idx_tFile_path", &t_file::path),
+#endif
                     make_index("idx_tFile_outdated_deleted", &t_file::is_outdated, &t_file::is_deleted),
                     make_index("idx_tFileHistory_file_time", &t_file_history::file_fk,
                                &t_file_history::time_stamp_created),
@@ -48,6 +57,14 @@ namespace sqfvm::language_server::database {
                     make_index("idx_tReference_file_line", &t_reference::file_fk, &t_reference::line),
                     make_index("idx_tReference_variable", &t_reference::variable_fk),
                     make_index("idx_tReference_source_file", &t_reference::source_file_fk),
+                    // Completion starts with config translation units, then filters
+                    // their declaration references before joining the variable row.
+                    make_index("idx_tReference_cfg_completion",
+                               &t_reference::source_file_fk,
+                               &t_reference::is_declaration,
+                               &t_reference::access,
+                               &t_reference::types,
+                               &t_reference::variable_fk),
                     make_index("idx_tVariable_file_scope", &t_variable::opt_file_fk, &t_variable::scope),
                     // Keep NOCASE explicit on the index as well: sqlite_orm's
                     // schema introspection cannot observe a legacy column's
@@ -157,12 +174,24 @@ namespace sqfvm::language_server::database {
     class context {
     public:
         using storage_t = decltype(internal::create_storage(std::string{}));
+        static constexpr int busy_timeout_ms = 5'000;
     private:
         std::filesystem::path m_db_path;
         bool m_bad;
         storage_t m_storage;
         std::map<std::string, sqlite_orm::sync_schema_result> m_sync_result;
         std::string m_error;
+
+        void prepare_storage() {
+            const auto parent_path = m_db_path.parent_path();
+            if (!std::filesystem::exists(parent_path))
+                std::filesystem::create_directories(parent_path);
+
+            // WAL allows request-side readers to make progress while an analysis
+            // batch is committed. sqlite_orm remembers this setting and reapplies
+            // it whenever its file-backed connection is reopened.
+            m_storage.pragma.journal_mode(sqlite_orm::journal_mode::WAL);
+        }
 
         void handle_generation() {
             auto generations = m_storage.get_all<internal::t_db_generation>();
@@ -189,6 +218,13 @@ namespace sqfvm::language_server::database {
                 : m_db_path(absolute(db_path)),
                   m_bad(true),
                   m_storage(internal::create_storage(m_db_path.string())) {
+            // sqlite_orm normally opens file-backed connections on demand. Its
+            // pragma.busy_timeout setter only affects the current connection, so
+            // use the per-open callback to cover every later ORM operation.
+            m_storage.on_open = [](sqlite3 *connection) {
+                if (sqlite3_busy_timeout(connection, busy_timeout_ms) != SQLITE_OK)
+                    throw std::runtime_error("Could not configure SQLite busy timeout.");
+            };
         }
 
         void migrate() {
@@ -200,10 +236,7 @@ namespace sqfvm::language_server::database {
             // Attempt generation migration. If this does not work, an exception is thrown
             // that can be ignored because we first have to sync the schema.
             try {
-                auto parent_path = m_db_path.parent_path();
-                if (!std::filesystem::exists(parent_path)) {
-                    std::filesystem::create_directories(parent_path);
-                }
+                prepare_storage();
                 handle_generation();
             } catch (const std::exception &) {
                 /* empty */
@@ -212,10 +245,7 @@ namespace sqfvm::language_server::database {
             // Sync the schema and migrate generation.
             // This is required to ensure the generation index is created and the database is too.
             try {
-                auto parent_path = m_db_path.parent_path();
-                if (!std::filesystem::exists(parent_path)) {
-                    std::filesystem::create_directories(parent_path);
-                }
+                prepare_storage();
                 m_sync_result = m_storage.sync_schema(false);
                 handle_generation();
                 m_bad = false;
@@ -262,6 +292,11 @@ namespace sqfvm::language_server::database {
             using errlogfnc_t = std::function<void(const std::string &)>;
             using success_t = bool;
             using abort_t = bool;
+
+            struct cfg_function_completion_result {
+                std::vector<tables::t_variable> variables;
+                bool is_incomplete{};
+            };
 
             [[nodiscard]] static success_t mark_all_files_as_deleted(
                     context &self,
@@ -329,6 +364,17 @@ namespace sqfvm::language_server::database {
                     context &self,
                     const context::operations::errlogfnc_t &fnc,
                     uint64_t variable_id);
+
+            /**
+             * Returns distinct CfgFunctions declarations with their variable rows in
+             * one joined statement. `limit + 1` is fetched internally so callers can
+             * accurately populate CompletionList.isIncomplete without an extra query.
+             */
+            [[nodiscard]] static std::pair<success_t, cfg_function_completion_result>
+            find_cfg_function_completion_variables(
+                    context &self,
+                    const context::operations::errlogfnc_t &fnc,
+                    std::size_t limit);
         };
     };
 }

@@ -1,7 +1,7 @@
 ﻿#ifndef SQFVM_LANGUAGE_SERVER_MAIN_HPP
 #define SQFVM_LANGUAGE_SERVER_MAIN_HPP
 
-int main(int argc, char **argv);
+int main();
 
 
 #endif //SQFVM_LANGUAGE_SERVER_MAIN_HPP

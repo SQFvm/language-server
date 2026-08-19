@@ -7,6 +7,7 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 
 #include <fileio/default.h>
@@ -45,6 +46,14 @@ namespace {
                && std::equal(left.begin(), left.end(), right.begin(), [](unsigned char lhs, unsigned char rhs) {
                    return std::tolower(lhs) == std::tolower(rhs);
                });
+    }
+
+    std::string lowercase_ascii(std::string_view value) {
+        std::string result(value);
+        std::transform(result.begin(), result.end(), result.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        return result;
     }
 }
 
@@ -204,6 +213,40 @@ namespace sqfvm::dap {
             error = "launch accepts either 'program' or 'config' plus 'function', not both.";
             return false;
         }
+
+        if (arguments.contains("cfgFunctionsBootstrap") && !arguments["cfgFunctionsBootstrap"].is_string()) {
+            error = "cfgFunctionsBootstrap must be a string.";
+            return false;
+        }
+        const auto bootstrap_mode = arguments.value("cfgFunctionsBootstrap", std::string{"none"});
+        if (bootstrap_mode != "none" && bootstrap_mode != "declared") {
+            error = "cfgFunctionsBootstrap must be either 'none' or 'declared'.";
+            return false;
+        }
+        if (has_program && bootstrap_mode != "none") {
+            error = "cfgFunctionsBootstrap is available only when launching a config/function pair.";
+            return false;
+        }
+        std::optional<std::unordered_set<std::string>> available_addons;
+        if (arguments.contains("availableAddons")) {
+            if (!arguments["availableAddons"].is_array()) {
+                error = "availableAddons must be an array of CfgPatches class names.";
+                return false;
+            }
+            available_addons.emplace();
+            for (const auto &addon: arguments["availableAddons"]) {
+                if (!addon.is_string() || addon.get_ref<const std::string &>().empty()) {
+                    error = "availableAddons entries must be non-empty strings.";
+                    return false;
+                }
+                available_addons->insert(lowercase_ascii(addon.get_ref<const std::string &>()));
+            }
+        }
+        if (arguments.contains("didJIP") && !arguments["didJIP"].is_boolean()) {
+            error = "didJIP must be a boolean.";
+            return false;
+        }
+        const bool did_jip = arguments.value("didJIP", false);
         if (!has_program && (!has_config || !has_function)) {
             error = "launch requires either an SQF file in 'program', or both 'config' and 'function'.";
             return false;
@@ -232,8 +275,11 @@ namespace sqfvm::dap {
             for (const auto &mapping: arguments["pathMappings"]) {
                 if (mapping.is_object() && mapping.contains("physical") && mapping.contains("virtual")
                     && mapping["physical"].is_string() && mapping["virtual"].is_string()) {
+                    auto physical = std::filesystem::path(mapping["physical"].get<std::string>());
+                    if (physical.is_relative())
+                        physical = base / physical;
                     m_runtime->fileio().add_mapping(
-                            mapping["physical"].get<std::string>(), mapping["virtual"].get<std::string>());
+                            normalized_path(physical), mapping["virtual"].get<std::string>());
                 }
             }
         }
@@ -243,11 +289,12 @@ namespace sqfvm::dap {
             m_runtime.reset();
             return false;
         };
-        auto parse_script = [&](const ::sqf::runtime::fileio::pathinfo &path,
+        auto parse_source = [&](std::string contents,
+                                const ::sqf::runtime::fileio::pathinfo &path,
                                 ::sqf::runtime::instruction_set &instructions,
                                 std::string &parse_error) {
-            const auto contents = m_runtime->fileio().read_file(path);
-            auto preprocessed = m_runtime->parser_preprocessor().preprocess(*m_runtime, contents, path);
+            auto preprocessed = m_runtime->parser_preprocessor().preprocess(
+                    *m_runtime, std::move(contents), path);
             if (!preprocessed.has_value()) {
                 parse_error = "Preprocessing failed for: " + path.physical;
                 return false;
@@ -259,6 +306,11 @@ namespace sqfvm::dap {
             }
             instructions = std::move(*parsed);
             return true;
+        };
+        auto parse_script = [&](const ::sqf::runtime::fileio::pathinfo &path,
+                                ::sqf::runtime::instruction_set &instructions,
+                                std::string &parse_error) {
+            return parse_source(m_runtime->fileio().read_file(path), path, instructions, parse_error);
         };
 
         ::sqf::runtime::instruction_set entry_instructions;
@@ -285,6 +337,17 @@ namespace sqfvm::dap {
             if (!std::filesystem::is_regular_file(config_path))
                 return fail_preparation("Arma config does not exist: " + config_path.string());
 
+            const auto discovered_pbo_mapping = arma::find_pbo_virtual_mapping(config_path, base);
+            if (discovered_pbo_mapping.has_value()) {
+                m_runtime->fileio().add_mapping(
+                        discovered_pbo_mapping->physical_root.string(),
+                        discovered_pbo_mapping->virtual_root);
+                output(
+                        "Using PBO virtual root '" + discovered_pbo_mapping->virtual_root
+                        + "' for " + discovered_pbo_mapping->physical_root.string(),
+                        "stdout");
+            }
+
             const auto config_contents = ::sqf::runtime::fileio::read_file_from_disk(config_path.string());
             if (!config_contents.has_value())
                 return fail_preparation("Failed to read Arma config: " + config_path.string());
@@ -298,6 +361,53 @@ namespace sqfvm::dap {
                     arma::config_source_kind_from_path(config_path));
             if (!catalog.has_value())
                 return fail_preparation("Parsing CfgFunctions failed for: " + config_path.string());
+            catalog->pbo_mapping = discovered_pbo_mapping;
+
+            const auto join_names = [](const std::vector<std::string> &names) {
+                std::ostringstream joined;
+                for (std::size_t index = 0; index < names.size(); ++index) {
+                    if (index > 0)
+                        joined << ", ";
+                    joined << names[index];
+                }
+                return joined.str();
+            };
+            if (available_addons.has_value()) {
+                for (const auto &patch: catalog->patches)
+                    available_addons->insert(lowercase_ascii(patch.name));
+                for (const auto &patch: catalog->patches) {
+                    std::vector<std::string> missing;
+                    for (const auto &dependency: patch.required_addons) {
+                        if (!available_addons->contains(lowercase_ascii(dependency)))
+                            missing.push_back(dependency);
+                    }
+                    if (missing.empty())
+                        continue;
+                    if (patch.skip_when_missing_dependencies) {
+                        return fail_preparation(
+                                "CfgPatches '" + patch.name + "' has skipWhenMissingDependencies enabled and "
+                                "requires unavailable addon(s): " + join_names(missing) + ".");
+                    }
+                    output(
+                            "CfgPatches '" + patch.name + "' requires unavailable addon(s): "
+                            + join_names(missing)
+                            + ". SQF-VM records this load-order metadata but cannot load Arma addons.",
+                            "stderr");
+                }
+            } else {
+                const bool has_dependency_metadata = std::any_of(
+                        catalog->patches.begin(), catalog->patches.end(), [](const auto &patch) {
+                            return !patch.required_addons.empty();
+                        }) || std::any_of(catalog->functions.begin(), catalog->functions.end(), [](const auto &function) {
+                            return !function.required_addons.empty();
+                        });
+                if (has_dependency_metadata) {
+                    output(
+                            "CfgPatches/CfgFunctions dependencies were discovered but not validated. "
+                            "Set availableAddons to enable deterministic dependency filtering.",
+                            "stderr");
+                }
+            }
 
             const auto requested_function = arguments["function"].get<std::string>();
             const auto selected = std::find_if(
@@ -313,10 +423,32 @@ namespace sqfvm::dap {
             }
 
             bool selected_loaded = false;
+            std::vector<const arma::cfg_function *> loaded_functions;
             auto mission_namespace = m_runtime->default_value_scope();
             for (const auto &function: catalog->functions) {
                 if (!ascii_iequals(function.extension, ".sqf"))
                     continue;
+
+                std::vector<std::string> missing_dependencies;
+                if (available_addons.has_value()) {
+                    for (const auto &dependency: function.required_addons) {
+                        if (!available_addons->contains(lowercase_ascii(dependency)))
+                            missing_dependencies.push_back(dependency);
+                    }
+                }
+                const bool is_selected = ascii_iequals(function.qualified_name, requested_function);
+                if (!missing_dependencies.empty()) {
+                    if (is_selected) {
+                        return fail_preparation(
+                                "CfgFunctions category for '" + function.qualified_name
+                                + "' requires unavailable addon(s): " + join_names(missing_dependencies) + ".");
+                    }
+                    output(
+                            "Skipping CfgFunctions entry '" + function.qualified_name
+                            + "'; unavailable addon(s): " + join_names(missing_dependencies),
+                            "stderr");
+                    continue;
+                }
 
                 std::optional<::sqf::runtime::fileio::pathinfo> function_info;
                 if (catalog->source_kind == arma::config_source_kind::mission) {
@@ -335,7 +467,6 @@ namespace sqfvm::dap {
                     function_info = m_runtime->fileio().get_info(function.script_path, config_info);
                 }
 
-                const bool is_selected = ascii_iequals(function.qualified_name, requested_function);
                 if (!function_info.has_value()) {
                     if (is_selected) {
                         return fail_preparation(
@@ -357,6 +488,7 @@ namespace sqfvm::dap {
 
                 mission_namespace->at(function.qualified_name) =
                         ::sqf::runtime::value(std::make_shared<::sqf::types::d_code>(instructions));
+                loaded_functions.push_back(&function);
                 if (is_selected) {
                     entry_instructions = std::move(instructions);
                     m_program = function_info->physical;
@@ -366,6 +498,44 @@ namespace sqfvm::dap {
             }
             if (!selected_loaded)
                 return fail_preparation("Unable to load CfgFunctions entry '" + requested_function + "'.");
+
+            if (bootstrap_mode == "declared") {
+                output(
+                        "Running the declared CfgFunctions hooks only. This does not emulate Arma object "
+                        "initialization, addon loading, scheduled/unscheduled boundaries, or generated function headers.",
+                        "stderr");
+                std::ostringstream bootstrap;
+                bool selected_invoked_as_hook = false;
+                const auto append_phase = [&](const auto predicate, std::string_view arguments_text) {
+                    for (const auto *function: loaded_functions) {
+                        if (!predicate(*function))
+                            continue;
+                        bootstrap << arguments_text << " call " << function->qualified_name << ";\n";
+                        selected_invoked_as_hook = selected_invoked_as_hook
+                                                   || ascii_iequals(function->qualified_name, requested_function);
+                    }
+                };
+                if (catalog->source_kind == arma::config_source_kind::addon) {
+                    append_phase([](const auto &function) { return function.pre_start; }, "[\"preStart\"]");
+                } else if (std::any_of(loaded_functions.begin(), loaded_functions.end(), [](const auto *function) {
+                    return function->pre_start;
+                })) {
+                    output("Ignoring preStart metadata from Description.ext; Arma supports it only in config.cpp.",
+                           "stderr");
+                }
+                append_phase([](const auto &function) { return function.pre_init; }, "[\"preInit\"]");
+                append_phase([](const auto &function) { return function.post_init; },
+                             did_jip ? "[\"postInit\", true]" : "[\"postInit\", false]");
+                if (!selected_invoked_as_hook)
+                    bootstrap << "[] call " << selected->qualified_name << ";\n";
+
+                const auto bootstrap_path = config_path.parent_path() / ".sqfvm-cfgfunctions-bootstrap.sqf";
+                const ::sqf::runtime::fileio::pathinfo bootstrap_info{
+                        bootstrap_path.string(), {}, "sqfvm/cfgfunctions/bootstrap"};
+                std::string parse_error;
+                if (!parse_source(bootstrap.str(), bootstrap_info, entry_instructions, parse_error))
+                    return fail_preparation(std::move(parse_error));
+            }
         }
 
         auto context = m_runtime->context_create().lock();

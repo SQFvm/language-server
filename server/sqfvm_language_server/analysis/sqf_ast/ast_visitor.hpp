@@ -95,8 +95,8 @@ namespace sqfvm::language_server::analysis::sqf_ast {
         virtual void end(sqf_ast_analyzer &a) = 0;
 
         virtual void analyze(
-                sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &sqf_ast_analyzer,
-                database::context &context) {}
+                sqfvm::language_server::analysis::sqf_ast::sqf_ast_analyzer &,
+                database::context &) {}
     };
 }
 #endif // SQFVM_LANGUAGE_SERVER_ANALYSIS_SQF_AST_AST_VISITOR_HPP

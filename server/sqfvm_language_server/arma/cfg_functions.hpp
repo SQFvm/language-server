@@ -31,15 +31,39 @@ namespace sqfvm::language_server::arma {
         std::string name;
         std::string script_path;
         std::string extension;
+        std::vector<std::string> required_addons;
+        bool pre_init{};
+        bool post_init{};
+        bool pre_start{};
+        bool recompile{};
+        std::optional<int> header_type;
         bool category_file_explicit{};
         bool function_file_explicit{};
         source_range declaration;
         std::optional<source_range> extension_value;
     };
 
+    struct cfg_patch {
+        std::string name;
+        std::vector<std::string> required_addons;
+        std::vector<std::string> units;
+        std::vector<std::string> weapons;
+        std::optional<std::string> addon_root_class;
+        std::optional<double> required_version;
+        bool skip_when_missing_dependencies{};
+        source_range declaration;
+    };
+
+    struct pbo_virtual_mapping {
+        std::filesystem::path physical_root;
+        std::string virtual_root;
+        std::filesystem::path marker_path;
+    };
+
     enum class cfg_functions_issue_kind {
         addon_category_file_required,
         unsupported_extension,
+        invalid_header_type,
     };
 
     struct cfg_functions_issue {
@@ -53,6 +77,8 @@ namespace sqfvm::language_server::arma {
         config_source_kind source_kind{config_source_kind::addon};
         std::filesystem::path source_path;
         std::vector<cfg_function> functions;
+        std::vector<cfg_patch> patches;
+        std::optional<pbo_virtual_mapping> pbo_mapping;
         std::vector<cfg_functions_issue> issues;
     };
 
@@ -71,6 +97,15 @@ namespace sqfvm::language_server::arma {
 
     [[nodiscard]] config_source_kind config_source_kind_from_path(
             const std::filesystem::path &source_path);
+
+    /**
+     * Finds the nearest PBO prefix marker between a config and the supplied project
+     * root. The mapping is metadata only; callers explicitly decide whether to add it
+     * to their virtual filesystem.
+     */
+    [[nodiscard]] std::optional<pbo_virtual_mapping> find_pbo_virtual_mapping(
+            const std::filesystem::path &source_path,
+            const std::filesystem::path &project_root);
 
     /**
      * Maps a mission CfgFunctions path to its local Description.ext root.

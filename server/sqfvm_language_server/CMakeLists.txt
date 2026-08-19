@@ -3,6 +3,25 @@
 #
 cmake_minimum_required(VERSION 3.16)
 
+# Keep strict diagnostics scoped to language-server-owned translation units.
+# Runtime and third-party targets retain their own warning policies, and warnings
+# intentionally remain non-fatal while the existing codebase is being tightened.
+function(sqfvm_enable_language_server_warnings target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE
+                /W4
+                /external:anglebrackets
+                /external:W0
+        )
+    elseif(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang|AppleClang")
+        target_compile_options(${target_name} PRIVATE
+                -Wall
+                -Wextra
+                -Wpedantic
+        )
+    endif()
+endfunction()
+
 # Add source to this project's executable.
 add_executable(sqfvm_language_server
         lsp/jsonrpc.hpp
@@ -57,6 +76,7 @@ set_target_properties(sqfvm_language_server PROPERTIES
         CXX_STANDARD_REQUIRED ON
         CXX_EXTENSIONS OFF
 )
+sqfvm_enable_language_server_warnings(sqfvm_language_server)
 
 # Add local git revision header
 list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake/")
@@ -82,12 +102,17 @@ target_link_libraries(sqfvm_language_server PRIVATE unofficial::sqlite3::sqlite3
 target_link_libraries(sqfvm_language_server PRIVATE sqlite_orm::sqlite_orm)
 
 if(BUILD_TESTING)
-    add_executable(sqfvm_jsonrpc_tests tests/jsonrpc_tests.cpp)
+    add_executable(sqfvm_jsonrpc_tests
+            tests/jsonrpc_tests.cpp
+            lsp/server.cpp
+            lsp/lspserver.cpp
+    )
     set_target_properties(sqfvm_jsonrpc_tests PROPERTIES
             CXX_STANDARD 20
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
     )
+    sqfvm_enable_language_server_warnings(sqfvm_jsonrpc_tests)
     target_link_libraries(sqfvm_jsonrpc_tests PRIVATE nlohmann_json::nlohmann_json)
     add_test(NAME sqfvm_jsonrpc_tests COMMAND sqfvm_jsonrpc_tests)
 
@@ -112,6 +137,7 @@ if(BUILD_TESTING)
             CXX_STANDARD_REQUIRED ON
             CXX_EXTENSIONS OFF
     )
+    sqfvm_enable_language_server_warnings(sqfvm_database_case_tests)
     target_link_libraries(sqfvm_database_case_tests PRIVATE
             nlohmann_json::nlohmann_json
             unofficial::sqlite3::sqlite3

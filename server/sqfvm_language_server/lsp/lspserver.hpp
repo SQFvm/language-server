@@ -4157,6 +4157,10 @@ namespace lsp::data {
                 */
             std::optional<Workspace> workspace;
             /*
+                    Window specific client capabilities.
+                */
+            std::optional<Window> window;
+            /*
                     Text document specific client capabilities.
                 */
             std::optional<text_document_client_capabilities> textDocument;
@@ -4168,6 +4172,7 @@ namespace lsp::data {
             static client_capabilities from_json(const nlohmann::json &node) {
                 client_capabilities res;
                 data::from_json(node, "workspace", res.workspace);
+                data::from_json(node, "window", res.window);
                 data::from_json(node, "textDocument", res.textDocument);
                 res.experimental = node.contains("experimental") ? node["experimental"] : nlohmann::json(nullptr);
                 return res;
@@ -4176,6 +4181,7 @@ namespace lsp::data {
             nlohmann::json to_json() const {
                 nlohmann::json json;
                 data::set_json(json, "workspace", workspace);
+                data::set_json(json, "window", window);
                 data::set_json(json, "textDocument", textDocument);
                 if (experimental.has_value()) {
                     json["experimental"] = *experimental;

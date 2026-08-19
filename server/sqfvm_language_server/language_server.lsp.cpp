@@ -67,189 +67,17 @@ void sqfvm::language_server::language_server::after_initialize(const ::lsp::data
         window_logMessage(::lsp::data::message_type::Log, sstream.str());
     }
 
-    // Unsaved editor snapshots are process-local state. If the previous server stopped
-    // unexpectedly, discard them and reload those files from disk during this scan.
-    try {
-        auto internal_file_ids = m_context->storage().select(
-                &database::tables::t_file_history::file_fk,
-                where(c(&database::tables::t_file_history::is_external) == false));
-        std::unordered_set<uint64_t> unique_file_ids(internal_file_ids.begin(), internal_file_ids.end());
-        m_context->storage().remove_all<database::tables::t_file_history>(
-                where(c(&database::tables::t_file_history::is_external) == false));
-        for (const auto file_id: unique_file_ids) {
-            auto file = m_context->storage().get_optional<database::tables::t_file>(file_id);
-            if (!file.has_value())
-                continue;
-            file->is_outdated = true;
-            m_context->storage().update(*file);
-        }
-    } catch (const std::exception &e) {
-        window_logMessage(
-                ::lsp::data::message_type::Warning,
-                std::string("Failed to discard stale editor snapshots: ") + e.what());
-    }
-
     log_sqlite_migration_report();
-
-    // Mark all files as deleted, so we can remove them later if they are not in the workspace anymore
-    if (!database::context::operations::mark_all_files_as_deleted(*m_context, context_err_log()))
-        return;
-
-    const auto dependency_path_key = [](const std::filesystem::path &path) {
-        auto key = path.lexically_normal().string();
-#if defined(_WIN32)
-        std::transform(key.begin(), key.end(), key.begin(), [](unsigned char character) {
-            return static_cast<char>(std::tolower(character));
-        });
-#endif
-        return key;
-    };
-    std::unordered_set<std::string> known_dependency_paths;
-    std::unordered_set<uint64_t> dependency_file_ids;
-    for (const auto &include: m_context->storage().get_all<database::tables::t_file_include>()) {
-        dependency_file_ids.insert(include.file_included_fk);
-        dependency_file_ids.insert(include.file_included_in_fk);
-        dependency_file_ids.insert(include.source_file_fk);
-    }
-    for (const auto file_id: dependency_file_ids) {
-        auto file = m_context->storage().get_optional<database::tables::t_file>(file_id);
-        if (file.has_value() && !supports_path(file->path))
-            known_dependency_paths.insert(dependency_path_key(file->path));
-    }
-
-    // Mark all files according to their state (deleted, outdated)
-    for (const auto &workspace_path: workspace_paths) {
-        std::error_code iterator_error;
-        std::filesystem::recursive_directory_iterator iter(
-                workspace_path,
-                std::filesystem::directory_options::skip_permission_denied,
-                iterator_error);
-        const std::filesystem::recursive_directory_iterator iter_end;
-        const auto advance_iterator = [&]() {
-            iterator_error.clear();
-            iter.increment(iterator_error);
-            if (iterator_error)
-                iter = iter_end;
-        };
-        while (iter != iter_end) {
-            auto file_path = iter->path().lexically_normal();
-            std::error_code entry_error;
-            const auto is_directory = iter->is_directory(entry_error);
-            if (is_ignored_path(file_path)) {
-                if (!entry_error && is_directory)
-                    iter.disable_recursion_pending();
-            } else if (!entry_error && !is_directory && supports_path(file_path)) {
-                auto file_last_write_time = iter->last_write_time(entry_error);
-                if (entry_error) {
-                    advance_iterator();
-                    continue;
-                }
-                uint64_t timestamp = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-#if defined(__GNUC__)
-                        date::clock_cast<std::chrono::system_clock>(file_last_write_time).time_since_epoch())
-                        .count();
-#else
-                        std::chrono::clock_cast<std::chrono::system_clock>(file_last_write_time).time_since_epoch())
-                        .count();
-#endif
-                auto [op_success, file] = database::context::operations::find_file_by_path(*m_context,
-                                                                                           context_err_log(),
-                                                                                           file_path);
-                if (!op_success) {
-                    advance_iterator();
-                    continue;
-                }
-
-                if (file.has_value()) {
-                    file->is_deleted = false;
-                    file->is_outdated = file->is_outdated || file->last_changed < timestamp;
-                    file->last_changed = timestamp;
-                    if (!database::context::operations::update(*m_context, context_err_log(), *file)) {
-                        advance_iterator();
-                        continue;
-                    }
-                    if (file->is_outdated) {
-                        auto file_contents = sqf::fileio::passthrough::read_file_from_disk(file_path.string());
-                        if (file_contents.has_value())
-                            push_file_history(*file, *file_contents, true);
-                    }
-                } else {
-                    database::tables::t_file f;
-                    f.path = file_path.string();
-                    f.last_changed = timestamp;
-                    f.is_deleted = false;
-                    f.is_outdated = true;
-                    if (!database::context::operations::insert(*m_context, context_err_log(), f)) {
-                        advance_iterator();
-                        continue;
-                    }
-                }
-            } else if (!entry_error && !is_directory && file_path.filename() == "$PBOPREFIX$") {
-                add_or_update_pboprefix_mapping_logging(file_path);
-            } else if (!entry_error && !is_directory
-                       && known_dependency_paths.contains(dependency_path_key(file_path))) {
-                // Non-translation-unit files can still be preprocessor dependencies. Keep
-                // existing dependency rows alive without indexing arbitrary workspace files.
-                auto [op_success, file] = database::context::operations::find_file_by_path(
-                        *m_context, context_err_log(), file_path);
-                if (!op_success) {
-                    advance_iterator();
-                    continue;
-                }
-                if (file.has_value()) {
-                    auto file_last_write_time = iter->last_write_time(entry_error);
-                    if (!entry_error) {
-                        const uint64_t timestamp = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
-#if defined(__GNUC__)
-                                date::clock_cast<std::chrono::system_clock>(file_last_write_time).time_since_epoch())
-                                .count();
-#else
-                                std::chrono::clock_cast<std::chrono::system_clock>(file_last_write_time).time_since_epoch())
-                                .count();
-#endif
-                        const bool changed = file->last_changed < timestamp;
-                        file->last_changed = timestamp;
-                        file->is_deleted = false;
-                        file->is_outdated = false;
-                        if (!database::context::operations::update(*m_context, context_err_log(), *file)) {
-                            advance_iterator();
-                            continue;
-                        }
-                        if (changed)
-                            mark_related_files_as_outdated(*file);
-                    }
-                }
-            }
-            advance_iterator();
-        }
-    }
-    debug_print_sqfvm_vpath_start_parameters();
-
-    // Clean dependent rows and invalidate includers before the analysis pass. The
-    // final table deletion below can then remove the file row without leaving orphans.
-    auto deleted_files = m_context->storage().get_all<database::tables::t_file>(
-            where(c(&database::tables::t_file::is_deleted) == true));
-    for (const auto &file: deleted_files)
-        delete_file(file);
-
-    if (!database::context::operations::for_each_file_not_outdated(
-            *m_context,
-            context_err_log(),
-            [&](auto &file) {
-                publish_diagnostics(file);
-                return false;
-            }))
-        return;
-
-    if (!database::context::operations::delete_files_flagged_with_is_deleted(*m_context, context_err_log()))
-        return;
-
+    m_workspace_paths = std::move(workspace_paths);
+    m_workspace_scan_pending.store(true, std::memory_order_release);
     schedule_analysis();
 }
 
 void sqfvm::language_server::language_server::on_initialized() {
-    if (m_context)
+    if (m_context) {
         register_file_watcher();
+        request_workspace_progress();
+    }
 }
 
 void sqfvm::language_server::language_server::on_workspace_didChangeConfiguration(
@@ -453,7 +281,7 @@ void sqfvm::language_server::language_server::on_textDocument_didOpen(
     if (!m_context)
         return;
     auto path = file_uri_to_path(params.text_document.uri);
-    if (!path.has_value() || !supports_path(*path))
+    if (!path.has_value() || is_ignored_path(*path))
         return;
     const auto uri = static_cast<::lsp::data::document_uri>(sanitize_to_uri(path->string()).full());
     queue_document_analysis(uri, *path, params.text_document.text, params.text_document.version, true);
@@ -475,7 +303,7 @@ void sqfvm::language_server::language_server::on_textDocument_didChange(
                     << path
                     << "'. Language server will update the mapping when the file is saved.";
         });
-    } else if (supports_path(path)) {
+    } else if (!is_ignored_path(path)) {
         const auto uri = static_cast<::lsp::data::document_uri>(sanitize_to_uri(path.string()).full());
         queue_document_analysis(
                 uri,
@@ -501,7 +329,7 @@ void sqfvm::language_server::language_server::on_textDocument_didSave(
         schedule_analysis();
         return;
     }
-    if (!supports_path(*path))
+    if (is_ignored_path(*path))
         return;
 
     auto content = params.text;
@@ -520,7 +348,7 @@ void sqfvm::language_server::language_server::on_textDocument_didClose(
     if (!m_context)
         return;
     auto path = file_uri_to_path(params.text_document.uri);
-    if (!path.has_value() || !supports_path(*path))
+    if (!path.has_value() || is_ignored_path(*path))
         return;
     const auto uri = static_cast<::lsp::data::document_uri>(sanitize_to_uri(path->string()).full());
     queue_document_analysis(uri, *path, {}, std::nullopt, false);
@@ -528,67 +356,35 @@ void sqfvm::language_server::language_server::on_textDocument_didClose(
 
 std::optional<std::vector<::lsp::data::folding_range>>
 sqfvm::language_server::language_server::on_textDocument_foldingRange(
-        const ::lsp::data::folding_range_params &params) {
+        const ::lsp::data::folding_range_params &) {
     return {};
 }
 
 std::optional<::lsp::data::completion_list> sqfvm::language_server::language_server::on_textDocument_completion(
-        const ::lsp::data::completion_params &params) {
+        const ::lsp::data::completion_params &) {
     if (!m_context)
         return std::nullopt;
 
     constexpr std::size_t maximum_cfg_function_items = 5000;
     std::lock_guard<std::mutex> analysis_lock(m_analyze_mutex);
-    auto config_sources = m_context->storage().get_all<database::tables::t_file>(
-            where(c(&database::tables::t_file::is_deleted) == false
-                  and (like(&database::tables::t_file::path, "%.cpp")
-                       or like(&database::tables::t_file::path, "%.ext"))));
+    auto [success, result] = database::context::operations::find_cfg_function_completion_variables(
+            *m_context,
+            context_err_log(),
+            maximum_cfg_function_items);
+    if (!success)
+        return std::nullopt;
 
-    std::unordered_set<uint64_t> seen_variables;
     std::vector<::lsp::data::completion_item> items;
-    items.reserve(std::min(config_sources.size() * 8, maximum_cfg_function_items));
-    bool incomplete = false;
-    std::size_t inspected_declarations = 0;
-    for (const auto &source: config_sources) {
-        const auto remaining = maximum_cfg_function_items - inspected_declarations;
-        auto declarations = m_context->storage().get_all<database::tables::t_reference>(
-                where(c(&database::tables::t_reference::source_file_fk) == source.id_pk
-                      and c(&database::tables::t_reference::is_declaration) == true
-                      and c(&database::tables::t_reference::access)
-                          == database::tables::t_reference::access_flags::set
-                      and c(&database::tables::t_reference::types)
-                          == database::tables::t_reference::type_flags::code),
-                limit(remaining + 1));
-        if (declarations.size() > remaining) {
-            declarations.resize(remaining);
-            incomplete = true;
-        }
-        inspected_declarations += declarations.size();
-
-        for (const auto &declaration: declarations) {
-            if (!seen_variables.insert(declaration.variable_fk).second)
-                continue;
-            const auto variable = m_context->storage().get_optional<database::tables::t_variable>(
-                    declaration.variable_fk);
-            if (!variable.has_value())
-                continue;
-            items.push_back({
-                    .label = variable->variable_name,
-                    .kind = static_cast<std::size_t>(lsp::data::completion_item_kind::Function),
-                    .detail = "Arma CfgFunctions function",
-            });
-        }
-        if (inspected_declarations == maximum_cfg_function_items) {
-            incomplete = incomplete || &source != &config_sources.back();
-            break;
-        }
+    items.reserve(result.variables.size());
+    for (const auto &variable: result.variables) {
+        items.push_back({
+                .label = variable.variable_name,
+                .kind = static_cast<std::size_t>(lsp::data::completion_item_kind::Function),
+                .detail = "Arma CfgFunctions function",
+        });
     }
-
-    std::sort(items.begin(), items.end(), [](const auto &left, const auto &right) {
-        return left.label < right.label;
-    });
     return lsp::data::completion_list{
-            .isIncomplete = incomplete,
+            .isIncomplete = result.is_incomplete,
             .items = std::move(items),
     };
 }

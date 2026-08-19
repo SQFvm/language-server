@@ -16,6 +16,7 @@
 #include <system_error>
 #include <thread>
 #include <iterator>
+#include <unordered_map>
 
 #if defined(__GNUC__)
 #include <date/tz.h>
@@ -25,6 +26,8 @@ using namespace std::string_view_literals;
 using namespace sqlite_orm;
 
 namespace {
+    constexpr auto workspace_progress_token = "sqfvm-workspace-index";
+
     bool path_component_equal(const std::filesystem::path &left, const std::filesystem::path &right) {
 #if defined(_WIN32)
         return iequal(left.string(), right.string());
@@ -47,11 +50,44 @@ namespace {
         return true;
     }
 
+    bool path_identity_equal(
+            const std::filesystem::path &left,
+            const std::filesystem::path &right) {
+        return path_is_same_or_descendant_of(left, right)
+               && path_is_same_or_descendant_of(right, left);
+    }
+
     std::string lowercase_ascii(std::string value) {
         std::transform(value.begin(), value.end(), value.begin(), [](unsigned char value) {
             return static_cast<char>(std::tolower(value));
         });
         return value;
+    }
+
+    bool is_likely_include_path(const std::filesystem::path &path) {
+        const auto extension = lowercase_ascii(path.extension().string());
+        return extension == ".inc" || extension == ".h"
+               || extension == ".hh" || extension == ".hpp";
+    }
+
+    std::string path_identity_key(const std::filesystem::path &path) {
+        auto key = path.lexically_normal().string();
+#if defined(_WIN32)
+        key = lowercase_ascii(std::move(key));
+#endif
+        return key;
+    }
+
+    std::uint64_t file_timestamp(
+            const std::filesystem::file_time_type &last_write_time) {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+#if defined(__GNUC__)
+                date::clock_cast<std::chrono::system_clock>(last_write_time).time_since_epoch())
+                .count());
+#else
+                std::chrono::clock_cast<std::chrono::system_clock>(last_write_time).time_since_epoch())
+                .count());
+#endif
     }
 
     std::string escape_sql_like(std::string_view value) {
@@ -104,15 +140,78 @@ void sqfvm::language_server::language_server::schedule_analysis() {
     (void) m_analysis_scheduler.schedule();
 }
 
+void sqfvm::language_server::language_server::request_workspace_progress() {
+    const auto &window = m_client_params.capabilities.window;
+    if (!window.has_value() || !window->workDoneProgress.value_or(false))
+        return;
+
+    {
+        std::lock_guard progress_lock(m_workspace_progress_mutex);
+        if (!m_workspace_scan_pending.load(std::memory_order_acquire))
+            return;
+        m_workspace_progress_started = false;
+        m_workspace_progress_finished = false;
+    }
+    m_rpc.send_request(
+            "window/workDoneProgress/create",
+            {{"token", workspace_progress_token}},
+            [this](const auto &response) {
+                if (response.error.has_value())
+                    return;
+                std::lock_guard progress_lock(m_workspace_progress_mutex);
+                if (m_workspace_progress_finished || m_workspace_progress_started)
+                    return;
+                m_workspace_progress_started = true;
+                m_rpc.send({
+                        std::nullopt,
+                        "$/progress",
+                        {
+                                {"token", workspace_progress_token},
+                                {"value", {
+                                        {"kind", "begin"},
+                                        {"title", "Indexing SQF workspace"},
+                                        {"cancellable", false},
+                                        {"message", "Discovering and analysing project files"},
+                                }},
+                        },
+                });
+            });
+}
+
+void sqfvm::language_server::language_server::finish_workspace_progress(std::string message) {
+    std::lock_guard progress_lock(m_workspace_progress_mutex);
+    m_workspace_progress_finished = true;
+    if (!m_workspace_progress_started)
+        return;
+    m_rpc.send({
+            std::nullopt,
+            "$/progress",
+            {
+                    {"token", workspace_progress_token},
+                    {"value", {
+                            {"kind", "end"},
+                            {"message", std::move(message)},
+                    }},
+            },
+    });
+    m_workspace_progress_started = false;
+}
+
 void sqfvm::language_server::language_server::queue_document_analysis(
         const ::lsp::data::document_uri &uri,
         const std::filesystem::path &path,
         std::string text,
         std::optional<::lsp::data::integer> version,
         bool is_open) {
-    const auto generation = m_analysis_scheduler.invalidate();
+    analysis_scheduler::generation_t generation{};
     {
         std::lock_guard lock(m_document_mutex);
+        // Content edits must not restart a large initial directory crawl from the
+        // first entry. They join its generation and are consumed from the latest
+        // overlay snapshot after discovery; normal post-scan edits still invalidate.
+        generation = m_workspace_scan_pending.load(std::memory_order_acquire)
+                     ? m_analysis_scheduler.current_generation()
+                     : m_analysis_scheduler.invalidate();
         auto &overlay = m_document_overlays[uri];
         overlay.path = path.lexically_normal();
         overlay.text = std::move(text);
@@ -133,21 +232,35 @@ void sqfvm::language_server::language_server::queue_document_analysis(
 
 std::optional<std::string> sqfvm::language_server::language_server::open_document_text(
         const std::filesystem::path &path) const {
-    const auto uri = static_cast<::lsp::data::document_uri>(sanitize_to_uri(path.string()).full());
+    const auto normalized_path = path.lexically_normal();
     std::lock_guard lock(m_document_mutex);
-    auto overlay = m_document_overlays.find(uri);
-    if (overlay == m_document_overlays.end() || !overlay->second.is_open)
-        return std::nullopt;
-    return overlay->second.text;
+    for (const auto &[uri, overlay]: m_document_overlays) {
+        (void) uri;
+        if (overlay.is_open && path_identity_equal(overlay.path, normalized_path))
+            return overlay.text;
+    }
+    return std::nullopt;
 }
 
 std::optional<::lsp::data::integer> sqfvm::language_server::language_server::open_document_version(
         const ::lsp::data::document_uri &uri) const {
     std::lock_guard lock(m_document_mutex);
     auto version = m_versions.find(uri);
-    return version == m_versions.end()
-           ? std::nullopt
-           : std::optional<::lsp::data::integer>{version->second};
+    if (version != m_versions.end())
+        return version->second;
+
+    const auto requested_path = file_uri_to_path(::lsp::data::uri{std::string_view{uri}});
+    if (!requested_path.has_value())
+        return std::nullopt;
+    for (const auto &[overlay_uri, overlay]: m_document_overlays) {
+        (void) overlay_uri;
+        if (overlay.is_open
+            && overlay.version.has_value()
+            && path_identity_equal(overlay.path, requested_path->lexically_normal())) {
+            return overlay.version;
+        }
+    }
+    return std::nullopt;
 }
 
 void sqfvm::language_server::language_server::run_scheduled_analysis(
@@ -161,9 +274,17 @@ void sqfvm::language_server::language_server::run_scheduled_analysis(
     try {
         if (!m_analysis_scheduler.is_current(generation))
             return;
+        const bool completes_workspace_index = m_workspace_scan_pending.load(std::memory_order_acquire);
+        if (completes_workspace_index && !scan_workspace(generation)) {
+            return;
+        }
         std::vector<pending_document> pending_documents;
         {
             std::lock_guard lock(m_document_mutex);
+            if (!m_analysis_scheduler.is_current(generation))
+                return;
+            if (completes_workspace_index)
+                m_workspace_scan_pending.store(false, std::memory_order_release);
             pending_documents.reserve(m_document_overlays.size());
             for (const auto &[uri, overlay]: m_document_overlays) {
                 if (overlay.generation <= generation && overlay.applied_generation < overlay.generation) {
@@ -179,21 +300,34 @@ void sqfvm::language_server::language_server::run_scheduled_analysis(
             for (const auto &pending: pending_documents) {
                 if (!m_analysis_scheduler.is_current(generation))
                     return;
-                if (!supports_path(pending.path))
-                    continue;
-                auto file = get_file_from_path(pending.path, true);
+                const bool is_translation_unit = supports_path(pending.path);
+                auto file = get_file_from_path(pending.path, false);
+                const bool newly_discovered_include = !file.has_value()
+                                                      && !is_translation_unit
+                                                      && is_likely_include_path(pending.path);
+                if (!file.has_value() && (is_translation_unit || newly_discovered_include))
+                    file = get_file_from_path(pending.path, true);
                 if (!file.has_value())
                     continue;
-                file->is_outdated = true;
                 file->is_deleted = false;
+                if (is_translation_unit)
+                    file->is_outdated = true;
                 m_context->storage().update(*file);
-                mark_related_files_as_outdated(*file);
+                if (newly_discovered_include) {
+                    // A previously unresolved include has no dependency edge yet.
+                    // Conservatively retry translation units once; successful
+                    // preprocessing records precise edges for later changes.
+                    mark_all_files_as_outdated();
+                } else {
+                    mark_related_files_as_outdated(*file);
+                }
             }
         }
 
         analyze_outdated_files(generation);
         if (!m_analysis_scheduler.is_current(generation))
             return;
+        finish_workspace_progress("Workspace index ready");
 
         std::lock_guard document_lock(m_document_mutex);
         for (const auto &pending: pending_documents) {
@@ -205,12 +339,240 @@ void sqfvm::language_server::language_server::run_scheduled_analysis(
                 m_document_overlays.erase(overlay);
         }
     } catch (const std::exception &e) {
+        {
+            std::lock_guard document_lock(m_document_mutex);
+            if (m_analysis_scheduler.is_current(generation))
+                m_workspace_scan_pending.store(false, std::memory_order_release);
+        }
+        finish_workspace_progress("Workspace indexing failed; see the language-server log");
         window_logMessage(
                 ::lsp::data::message_type::Error,
                 std::string("Scheduled analysis failed: ") + e.what());
     } catch (...) {
+        {
+            std::lock_guard document_lock(m_document_mutex);
+            if (m_analysis_scheduler.is_current(generation))
+                m_workspace_scan_pending.store(false, std::memory_order_release);
+        }
+        finish_workspace_progress("Workspace indexing failed; see the language-server log");
         window_logMessage(::lsp::data::message_type::Error, "Scheduled analysis failed with an unknown error.");
     }
+}
+
+bool sqfvm::language_server::language_server::scan_workspace(
+        analysis_scheduler::generation_t generation) {
+    using database::tables::t_file;
+    using database::tables::t_diagnostic;
+    using database::tables::t_file_history;
+    using database::tables::t_file_include;
+
+    struct discovered_file {
+        std::filesystem::path path;
+        std::uint64_t timestamp{};
+        bool is_translation_unit{};
+    };
+
+    if (!m_analysis_scheduler.is_current(generation))
+        return false;
+
+    std::unordered_set<std::uint64_t> internal_history_file_ids;
+    std::unordered_set<std::string> known_dependency_paths;
+    {
+        std::lock_guard analysis_lock(m_analyze_mutex);
+        if (!m_context || !m_analysis_scheduler.is_current(generation))
+            return false;
+
+        auto internal_file_ids = m_context->storage().select(
+                &t_file_history::file_fk,
+                where(c(&t_file_history::is_external) == false));
+        internal_history_file_ids.insert(internal_file_ids.begin(), internal_file_ids.end());
+
+        std::unordered_set<std::uint64_t> dependency_file_ids;
+        for (const auto &include: m_context->storage().get_all<t_file_include>()) {
+            dependency_file_ids.insert(include.file_included_fk);
+            dependency_file_ids.insert(include.file_included_in_fk);
+            dependency_file_ids.insert(include.source_file_fk);
+        }
+        for (const auto &file: m_context->storage().get_all<t_file>()) {
+            if (dependency_file_ids.contains(file.id_pk) && !supports_path(file.path))
+                known_dependency_paths.insert(path_identity_key(file.path));
+        }
+    }
+
+    std::vector<discovered_file> discovered_files;
+    std::vector<std::filesystem::path> pboprefix_files;
+    std::unordered_set<std::string> seen_paths;
+    bool enumeration_complete = true;
+    for (const auto &workspace_path: m_workspace_paths) {
+        std::error_code iterator_error;
+        std::filesystem::recursive_directory_iterator iterator(
+                workspace_path,
+                std::filesystem::directory_options::none,
+                iterator_error);
+        const std::filesystem::recursive_directory_iterator end;
+        if (iterator_error) {
+            enumeration_complete = false;
+            continue;
+        }
+        while (iterator != end) {
+            if (!m_analysis_scheduler.is_current(generation))
+                return false;
+
+            const auto path = iterator->path().lexically_normal();
+            std::error_code entry_error;
+            const bool is_directory = iterator->is_directory(entry_error);
+            if (entry_error) {
+                enumeration_complete = false;
+            } else if (is_ignored_path(path)) {
+                if (is_directory)
+                    iterator.disable_recursion_pending();
+            } else if (!is_directory) {
+                const bool is_regular_file = iterator->is_regular_file(entry_error);
+                if (entry_error) {
+                    enumeration_complete = false;
+                } else if (is_regular_file) {
+                    const auto key = path_identity_key(path);
+                    const bool is_translation_unit = supports_path(path);
+                    const bool is_dependency = known_dependency_paths.contains(key);
+                    if (is_translation_unit || is_dependency) {
+                        auto last_write_time = iterator->last_write_time(entry_error);
+                        if (entry_error) {
+                            enumeration_complete = false;
+                        } else if (seen_paths.insert(key).second) {
+                            discovered_files.push_back({
+                                    .path = path,
+                                    .timestamp = file_timestamp(last_write_time),
+                                    .is_translation_unit = is_translation_unit,
+                            });
+                        }
+                    } else if (iequal(path.filename().string(), "$PBOPREFIX$")
+                               || iequal(path.filename().string(), "$PBOPREFIX$.txt")) {
+                        pboprefix_files.push_back(path);
+                    }
+                }
+            }
+
+            iterator.increment(iterator_error);
+            if (iterator_error) {
+                enumeration_complete = false;
+                break;
+            }
+        }
+    }
+
+    {
+        std::lock_guard analysis_lock(m_analyze_mutex);
+        if (!m_context || !m_analysis_scheduler.is_current(generation))
+            return false;
+
+        auto &storage = m_context->storage();
+        std::unordered_map<std::string, t_file> current_by_path;
+        auto current_files = storage.get_all<t_file>();
+        current_by_path.reserve(current_files.size());
+        for (auto &file: current_files)
+            current_by_path.emplace(path_identity_key(file.path), std::move(file));
+
+        bool transaction_started = false;
+        try {
+            storage.begin_transaction();
+            transaction_started = true;
+            storage.remove_all<t_file_history>(where(c(&t_file_history::is_external) == false));
+            if (enumeration_complete)
+                storage.update_all(set(c(&t_file::is_deleted) = true));
+
+            std::vector<t_file> files_invalidating_dependents;
+            std::size_t applied_count = 0;
+            for (const auto &discovered: discovered_files) {
+                const auto current = current_by_path.find(path_identity_key(discovered.path));
+                if (current != current_by_path.end()) {
+                    auto file = current->second;
+                    const bool stale_snapshot = internal_history_file_ids.contains(file.id_pk);
+                    const bool changed_on_disk = file.last_changed < discovered.timestamp;
+                    const bool invalidate_dependents = file.is_outdated || stale_snapshot || changed_on_disk;
+                    file.is_deleted = false;
+                    file.is_outdated = discovered.is_translation_unit
+                                       ? invalidate_dependents
+                                       : false;
+                    file.last_changed = discovered.timestamp;
+                    storage.update(file);
+                    if (invalidate_dependents)
+                        files_invalidating_dependents.push_back(file);
+                } else if (discovered.is_translation_unit) {
+                    t_file file{};
+                    file.path = discovered.path.string();
+                    file.last_changed = discovered.timestamp;
+                    file.is_deleted = false;
+                    file.is_outdated = true;
+                    storage.insert(file);
+                }
+                ++applied_count;
+                if ((applied_count & 0xffU) == 0
+                    && !m_analysis_scheduler.is_current(generation)) {
+                    storage.rollback();
+                    transaction_started = false;
+                    return false;
+                }
+            }
+            for (const auto &changed_file: files_invalidating_dependents)
+                mark_related_files_as_outdated(changed_file);
+            if (!m_analysis_scheduler.run_if_current(generation, [&] { storage.commit(); })) {
+                storage.rollback();
+                transaction_started = false;
+                return false;
+            }
+            transaction_started = false;
+        } catch (...) {
+            if (transaction_started)
+                storage.rollback();
+            throw;
+        }
+
+        if (!m_analysis_scheduler.is_current(generation))
+            return false;
+
+        for (const auto &pboprefix: pboprefix_files)
+            add_or_update_pboprefix_mapping_logging(pboprefix);
+        debug_print_sqfvm_vpath_start_parameters();
+
+        if (enumeration_complete) {
+            auto deleted_files = storage.get_all<t_file>(where(c(&t_file::is_deleted) == true));
+            for (const auto &file: deleted_files) {
+                if (!m_analysis_scheduler.is_current(generation))
+                    return false;
+                delete_file(file, generation);
+            }
+        }
+
+        // A fresh client has no cached empty diagnostics. Republish only persisted
+        // sources that actually have a diagnostic, avoiding one notification per
+        // clean file in very large cached workspaces.
+        auto diagnostic_source_ids = storage.select(
+                &t_diagnostic::source_file_fk,
+                where(c(&t_diagnostic::is_suppressed) == false));
+        std::sort(diagnostic_source_ids.begin(), diagnostic_source_ids.end());
+        diagnostic_source_ids.erase(
+                std::unique(diagnostic_source_ids.begin(), diagnostic_source_ids.end()),
+                diagnostic_source_ids.end());
+        for (const auto source_file_id: diagnostic_source_ids) {
+            if (!m_analysis_scheduler.is_current(generation))
+                return false;
+            auto source = storage.get_optional<t_file>(source_file_id);
+            if (source.has_value() && !source->is_deleted && !source->is_outdated)
+                publish_diagnostics(*source, true, generation);
+        }
+        if (enumeration_complete
+            && !database::context::operations::delete_files_flagged_with_is_deleted(
+                    *m_context, context_err_log())) {
+            throw std::runtime_error("Failed to remove files no longer present in the workspace.");
+        }
+    }
+
+    if (!enumeration_complete) {
+        window_logMessage(
+                ::lsp::data::message_type::Warning,
+                "Workspace discovery could not read every path; cached entries from unseen paths were preserved.");
+    }
+    return m_analysis_scheduler.is_current(generation);
 }
 
 void sqfvm::language_server::language_server::analyze_outdated_files(
@@ -223,50 +585,42 @@ void sqfvm::language_server::language_server::analyze_outdated_files(
     for (std::size_t round = 0; round < max_convergence_rounds; ++round) {
         if (!analysis_is_current(generation))
             return;
-        std::vector<database::tables::t_file> outdated_files;
+        std::vector<std::uint64_t> outdated_ids;
         {
             std::lock_guard analysis_lock(m_analyze_mutex);
             if (!m_context || !analysis_is_current(generation))
                 return;
-            if (!database::context::operations::for_each_file_outdated_and_not_deleted(
-                    *m_context,
-                    context_err_log(),
-                    [&](auto &file) {
-                        outdated_files.push_back(file);
-                        return false;
-                    })) {
-                return;
-            }
+            outdated_ids = m_context->storage().select(
+                    &database::tables::t_file::id_pk,
+                    where(c(&database::tables::t_file::is_outdated) == true
+                          and c(&database::tables::t_file::is_deleted) == false),
+                    order_by(&database::tables::t_file::id_pk));
         }
-        if (outdated_files.empty())
+        if (outdated_ids.empty())
             return;
 
-        std::sort(outdated_files.begin(), outdated_files.end(), [](const auto &left, const auto &right) {
-            return left.id_pk < right.id_pk;
-        });
-        std::vector<std::uint64_t> outdated_ids;
-        outdated_ids.reserve(outdated_files.size());
-        std::transform(
-                outdated_files.begin(), outdated_files.end(), std::back_inserter(outdated_ids),
-                [](const auto &file) { return file.id_pk; });
         if (outdated_ids == previous_outdated_ids) {
             window_logMessage(
                     ::lsp::data::message_type::Warning,
                     "Workspace analysis made no progress; deferred remaining files until the next change.");
             return;
         }
-        previous_outdated_ids = std::move(outdated_ids);
+        previous_outdated_ids = outdated_ids;
 
-        for (const auto &file: outdated_files) {
+        for (const auto file_id: outdated_ids) {
             if (!analysis_is_current(generation))
                 return;
+            std::optional<database::tables::t_file> file;
             {
-                // Serialize one file at a time so queries can observe the last
-                // committed snapshot between files during a large reindex.
                 std::lock_guard analysis_lock(m_analyze_mutex);
-                if (!analysis_is_current(generation) || !analyse_file(file, generation))
+                if (!m_context || !analysis_is_current(generation))
                     return;
+                file = m_context->storage().get_optional<database::tables::t_file>(file_id);
             }
+            if (!file.has_value() || file->is_deleted || !file->is_outdated)
+                continue;
+            if (!analyse_file(*file, generation))
+                return;
             std::this_thread::yield();
         }
     }
@@ -276,15 +630,9 @@ void sqfvm::language_server::language_server::analyze_outdated_files(
         std::lock_guard analysis_lock(m_analyze_mutex);
         if (!m_context || !analysis_is_current(generation))
             return;
-        if (!database::context::operations::for_each_file_outdated_and_not_deleted(
-                *m_context,
-                context_err_log(),
-                [&](const auto &) {
-                    has_remaining_files = true;
-                    return true;
-                })) {
-            return;
-        }
+        has_remaining_files = m_context->storage().count<database::tables::t_file>(
+                where(c(&database::tables::t_file::is_outdated) == true
+                      and c(&database::tables::t_file::is_deleted) == false)) != 0;
     }
     if (has_remaining_files) {
         window_logMessage(
@@ -341,11 +689,12 @@ void sqfvm::language_server::language_server::push_file_history(
         std::string contents,
         bool is_external) {
     m_context->storage().remove_all<database::tables::t_file_history>(
-            where(c(&database::tables::t_file_history::file_fk) == file.id_pk));
+            where(c(&database::tables::t_file_history::file_fk) == file.id_pk
+                  and c(&database::tables::t_file_history::is_external) == is_external));
     auto time_stamp = (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch())
             .count();
-    auto _ = database::context::operations::insert(
+    (void) database::context::operations::insert(
             *m_context,
             context_err_log(),
             database::tables::t_file_history{
@@ -356,10 +705,34 @@ void sqfvm::language_server::language_server::push_file_history(
             });
 }
 
+void sqfvm::language_server::language_server::set_analysis_overlay_marker(
+        const database::tables::t_file &file,
+        bool used_overlay) {
+    using database::tables::t_file_history;
+    m_context->storage().remove_all<t_file_history>(
+            where(c(&t_file_history::file_fk) == file.id_pk
+                  and c(&t_file_history::is_external) == false));
+    if (!used_overlay)
+        return;
+
+    m_context->storage().insert(t_file_history{
+            .file_fk = file.id_pk,
+            // This row is a durable provenance marker, not a content cache. Disk
+            // snapshots are stored separately with is_external=true.
+            .content = {},
+            .time_stamp_created = static_cast<std::uint64_t>(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::system_clock::now().time_since_epoch()).count()),
+            .is_external = false,
+    });
+}
+
 
 sqfvm::language_server::language_server::language_server()
         : m_sqfvm_factory(this),
           m_analysis_scheduler([this](auto generation) { run_scheduled_analysis(generation); }) {
+    m_sqfvm_factory.set_file_overlay_provider(
+            [this](const auto &path) { return open_document_text(path); });
     m_analyzer_factory.set(
             ".sqf", [](
                     auto ls_path,
@@ -408,6 +781,8 @@ sqfvm::language_server::language_server::language_server(jsonrpc &&rpc)
         : server(std::move(rpc)),
           m_sqfvm_factory(this),
           m_analysis_scheduler([this](auto generation) { run_scheduled_analysis(generation); }) {
+    m_sqfvm_factory.set_file_overlay_provider(
+            [this](const auto &path) { return open_document_text(path); });
     m_analyzer_factory.set(
             ".sqf", [](
                     auto ls_path,
@@ -550,7 +925,9 @@ bool sqfvm::language_server::language_server::delete_file(const std::filesystem:
     return true;
 }
 
-void sqfvm::language_server::language_server::delete_file(sqfvm::language_server::database::tables::t_file file) {
+void sqfvm::language_server::language_server::delete_file(
+        sqfvm::language_server::database::tables::t_file file,
+        std::optional<analysis_scheduler::generation_t> generation) {
     using namespace sqfvm::language_server::database::tables;
     mark_related_files_as_outdated(file);
     file.is_deleted = true;
@@ -615,7 +992,7 @@ void sqfvm::language_server::language_server::delete_file(sqfvm::language_server
     }
     m_context->storage().remove_all<t_code_action>(
             where(c(&t_code_action::file_fk) == file.id_pk));
-    publish_diagnostics(file);
+    publish_diagnostics(file, true, generation);
 }
 
 void sqfvm::language_server::language_server::mark_related_files_as_outdated(
@@ -667,6 +1044,9 @@ bool sqfvm::language_server::language_server::analyse_file(
         std::optional<analysis_scheduler::generation_t> generation) {
     if (!analysis_is_current(generation))
         return false;
+    std::unique_lock analysis_lock(m_analyze_mutex);
+    if (!m_context || !analysis_is_current(generation))
+        return false;
     if (!supports_path(file.path)) {
         if (file.is_outdated) {
             auto updated_file = file;
@@ -685,6 +1065,7 @@ bool sqfvm::language_server::language_server::analyse_file(
     }
 
     auto overlay_content = open_document_text(file.path);
+    const bool root_uses_overlay = overlay_content.has_value();
     uint64_t timestamp{};
     if (!overlay_content.has_value()) {
         std::error_code last_write_error;
@@ -708,7 +1089,8 @@ bool sqfvm::language_server::language_server::analyse_file(
         content = std::move(*overlay_content);
     } else {
         auto contents = m_context->storage().get_all<sqfvm::language_server::database::tables::t_file_history>(
-                where(c(&database::tables::t_file_history::file_fk) == file.id_pk),
+                where(c(&database::tables::t_file_history::file_fk) == file.id_pk
+                      and c(&database::tables::t_file_history::is_external) == true),
                 order_by(&database::tables::t_file_history::time_stamp_created).desc(),
                 limit(1));
         if (contents.empty() || contents[0].time_stamp_created < timestamp) {
@@ -750,27 +1132,26 @@ bool sqfvm::language_server::language_server::analyse_file(
         m_context->storage().update(updated_file);
         return true;
     }
-    window_log(::lsp::data::message_type::Log, [&](auto &sstream) {
-        sstream << "Analyzing '" << file.path << "'";
-    });
-
     try {
         if (!file_ignored) {
+            // Analyzer traversal still resolves included-file paths through its own
+            // database context, which can insert file rows. Keep it serialized with
+            // watcher/config mutations until analysis becomes completely write-free.
             analyzer_opt.value()->analyze();
             if (!analysis_is_current(generation))
                 return false;
-            if (generation.has_value()) {
-                // The generation check and database commit are one linearized
-                // operation. A didChange that invalidates this generation cannot
-                // slip between the check and a stale SQLite write.
-                if (!m_analysis_scheduler.run_if_current(
-                        *generation,
-                        [&] { analyzer_opt.value()->commit(); })) {
-                    return false;
-                }
-            } else {
-                analyzer_opt.value()->commit();
-            }
+            const bool analysis_uses_overlay = root_uses_overlay
+                                               || analyzer_opt.value()->uses_file_overlay();
+            set_analysis_overlay_marker(file, analysis_uses_overlay);
+            // Commit can be substantial (cross-file visitor work plus row mapping),
+            // so never hold the scheduler mutex across it. An edit may invalidate
+            // this generation while the transaction finishes; the post-commit check
+            // suppresses stale publication and the queued generation replaces it.
+            analyzer_opt.value()->commit();
+            if (!analysis_is_current(generation))
+                return false;
+            if (!analysis_uses_overlay)
+                set_analysis_overlay_marker(file, false);
         } else if (file.is_outdated) {
             auto updated_file = file;
             updated_file.is_outdated = false;
@@ -781,6 +1162,8 @@ bool sqfvm::language_server::language_server::analyse_file(
     catch (std::exception &e) {
         if (!analysis_is_current(generation))
             return false;
+        if (root_uses_overlay || analyzer_opt.value()->uses_file_overlay())
+            set_analysis_overlay_marker(file, true);
         std::stringstream sstream;
         sstream << "Failed to analyze '" << file.path << "': " << e.what();
         const auto record_failure = [&] {
@@ -813,12 +1196,7 @@ bool sqfvm::language_server::language_server::analyse_file(
             failed_file.is_outdated = false;
             m_context->storage().update(failed_file);
         };
-        if (generation.has_value()) {
-            if (!m_analysis_scheduler.run_if_current(*generation, record_failure))
-                return false;
-        } else {
-            record_failure();
-        }
+        record_failure();
     }
     if (!analysis_is_current(generation))
         return false;
@@ -985,14 +1363,23 @@ bool sqfvm::language_server::language_server::index_created_path(const std::file
         return true;
     }
 
-    auto file_opt = get_file_from_path(path, supports_path(path));
+    const bool is_translation_unit = supports_path(path);
+    auto file_opt = get_file_from_path(path, false);
+    const bool newly_discovered_include = !file_opt.has_value()
+                                              && !is_translation_unit
+                                              && is_likely_include_path(path);
+    if (!file_opt.has_value() && (is_translation_unit || newly_discovered_include))
+        file_opt = get_file_from_path(path, true);
     if (!file_opt.has_value())
         return false;
     auto file = file_opt.value();
     file.is_deleted = false;
-    file.is_outdated = supports_path(path);
+    file.is_outdated = is_translation_unit;
     m_context->storage().update(file);
-    mark_related_files_as_outdated(file);
+    if (newly_discovered_include)
+        mark_all_files_as_outdated();
+    else
+        mark_related_files_as_outdated(file);
     return true;
 }
 
@@ -1009,14 +1396,23 @@ bool sqfvm::language_server::language_server::index_changed_path(const std::file
         return true;
     }
 
-    auto file_opt = get_file_from_path(path.string(), supports_path(path));
+    const bool is_translation_unit = supports_path(path);
+    auto file_opt = get_file_from_path(path, false);
+    const bool newly_discovered_include = !file_opt.has_value()
+                                              && !is_translation_unit
+                                              && is_likely_include_path(path);
+    if (!file_opt.has_value() && (is_translation_unit || newly_discovered_include))
+        file_opt = get_file_from_path(path, true);
     if (!file_opt.has_value())
         return false;
     auto file = file_opt.value();
-    file.is_outdated = supports_path(path);
+    file.is_outdated = is_translation_unit;
     file.is_deleted = false;
     m_context->storage().update(file);
-    mark_related_files_as_outdated(file);
+    if (newly_discovered_include)
+        mark_all_files_as_outdated();
+    else
+        mark_related_files_as_outdated(file);
     return true;
 }
 

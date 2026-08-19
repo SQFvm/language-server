@@ -26,6 +26,10 @@ namespace sqfvm::language_server::analysis {
 
         // Commit the analysis to the database.
         virtual void commit() = 0;
+
+        // True when analysis consumed at least one open-document overlay, including
+        // an unsaved preprocessor include supplied by the runtime file layer.
+        [[nodiscard]] virtual bool uses_file_overlay() const { return false; }
     };
 
     class analyzer_factory {

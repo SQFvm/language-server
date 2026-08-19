@@ -131,6 +131,25 @@ jobs:
         # Build your program with the given configuration. Note that --config is needed because the default Windows generator is a multi-config generator (Visual Studio generator).
         run: cmake --build ${{ steps.strings.outputs.build-output-dir }} --config ${{ matrix.build_type }}
 
+      - name: Verify Windows extension executables
+        if: ${{ matrix.os == 'windows-latest' }}
+        shell: pwsh
+        run: |
+          $artifactDirectory = Join-Path '${{ steps.strings.outputs.build-output-dir }}' 'sqfvm_language_server/Release'
+          @('sqfvm_language_server.exe', 'sqfvm_debug_adapter.exe') | ForEach-Object {
+            $artifactPath = Join-Path $artifactDirectory $_
+            if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {
+              throw "Required extension executable is missing: $artifactPath"
+            }
+          }
+
+      - name: Verify Linux extension executables
+        if: ${{ matrix.os == 'ubuntu-latest' }}
+        shell: bash
+        run: |
+          test -x "${{ steps.strings.outputs.build-output-dir }}/sqfvm_language_server/sqfvm_language_server"
+          test -x "${{ steps.strings.outputs.build-output-dir }}/sqfvm_language_server/sqfvm_debug_adapter"
+
       #    - name: Test
       #      working-directory: ${{ steps.strings.outputs.build-output-dir }}
       #      # Execute tests defined by the CMake configuration. Note that --build-config is needed because the default Windows generator is a multi-config generator (Visual Studio generator).
