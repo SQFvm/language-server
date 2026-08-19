@@ -304,6 +304,7 @@
     "extensionDependencies": [],
     "scripts": {
         "compile": "tsc -b",
+        "package": "vsce package --no-yarn",
         "watch": "tsc -b -w"
     },
     "devDependencies": {

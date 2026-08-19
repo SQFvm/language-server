@@ -1,141 +1,75 @@
-# This starter workflow is for a CMake project running on multiple platforms. There is a different starter workflow if you just want a single platform.
-# See: https://github.com/actions/starter-workflows/blob/main/ci/cmake-single-platform.yml
-name: CMake on multiple platforms
+name: Build and publish VS Code extension
 
 on:
   push:
-    branches: [ "master" ]
+    branches: [master]
+  pull_request:
+    branches: [master]
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the packaged extension to the VS Code Marketplace
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: ${{ matrix.os }}
-
+    name: Build server (${{ matrix.arch }})
+    runs-on: windows-latest
     strategy:
-      # Set fail-fast to false to ensure that feedback is delivered for all matrix combinations. Consider changing this to true when your workflow is stable.
       fail-fast: true
-
-      # Set up a matrix to run the following 3 configurations:
-      # 1. <Windows, Release, latest MSVC compiler toolchain on the default runner image, default generator>
-      # 2. <Linux, Release, latest GCC compiler toolchain on the default runner image, default generator>
-      # 3. <Linux, Release, latest Clang compiler toolchain on the default runner image, default generator>
-      #
-      # To add more build types (Release, Debug, RelWithDebInfo, etc.) customize the build_type list.
       matrix:
-        # ToDo: Fix macos build
-        # ToDo: Find alternative for std::chrono::clock_cast on non-msvc compilers
-        # os: [ubuntu-latest, windows-latest, macos-latest]
-        os: [windows-latest]
-        build_type: [Release]
-        c_compiler: [clang, cl]
-        arch: [x86, x64]
         include:
-          - os: windows-latest
-            c_compiler: cl
-            cpp_compiler: cl
-            arch: x86
+          - arch: x86
+            cmake_arch: Win32
             vcpkg_triplet: x86-windows
-            platform: windows
-          - os: windows-latest
-            c_compiler: cl
-            cpp_compiler: cl
-            arch: x64
+            artifact_name: windows-x86
+          - arch: x64
+            cmake_arch: x64
             vcpkg_triplet: x64-windows
-            platform: windows
-          #- os: macos-latest
-          #  c_compiler: clang
-          #  cpp_compiler: clang++
-          #  vcpkg_triplet: x64-osx-release
-          #  platform: macos
-          #- os: ubuntu-latest
-          #  c_compiler: clang
-          #  cpp_compiler: clang++
-          #  vcpkg_triplet: x64-linux-release
-          #  platform: linux
-        exclude:
-          # windows-latest
-          - os: windows-latest
-            c_compiler: gcc
-          - os: windows-latest
-            c_compiler: clang
-
-          ## ubuntu-latest
-          #- os: ubuntu-latest
-          #  c_compiler: clang
-          #  arch: x86
-          #- os: ubuntu-latest
-          #  c_compiler: cl
-          #  arch: x86
-          #- os: ubuntu-latest
-          #  c_compiler: cl
-          #  arch: x64
-
-          ## macos-latest
-          #- os: macos-latest
-          #  c_compiler: clang
-          #  arch: x86
-          #- os: macos-latest
-          #  c_compiler: cl
-          #  arch: x86
-          #- os: macos-latest
-          #  c_compiler: cl
-          #  arch: x64
+            artifact_name: windows-x64
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Check out repository and submodules
+        uses: actions/checkout@v7
         with:
-          submodules: true
+          submodules: recursive
 
-      - name: vcpkg build
+      - name: Restore and build vcpkg dependencies
         uses: johnwason/vcpkg-action@v8
         id: vcpkg
         with:
           manifest-dir: ${{ github.workspace }}/server
           triplet: ${{ matrix.vcpkg_triplet }}
-          cache-key: ${{ matrix.os }}-${{ matrix.arch }}
+          cache-key: windows-${{ matrix.arch }}
           revision: 4493042c759d3bdff26164695dbee500d1e696c8
           token: ${{ github.token }}
 
-      - name: Set reusable strings
-        # Turn repeated input strings (such as the build output directory) into step outputs. These step outputs can be used throughout the workflow file.
-        id: strings
-        shell: bash
-        run: |
-          echo "build-output-dir=${{ github.workspace }}/build" >> "$GITHUB_OUTPUT"
-
       - name: Configure CMake
-        # Configure CMake in a 'build' subdirectory. `CMAKE_BUILD_TYPE` is only required if you are using a single-configuration generator such as make.
-        # See https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html?highlight=cmake_build_type
-        if: ${{ matrix.os != 'windows-latest' }}
-        run: >
-          cmake -B ${{ steps.strings.outputs.build-output-dir }}
-          -DCMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }}
-          -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
+        run: >-
+          cmake
+          -S "${{ github.workspace }}/server"
+          -B "${{ github.workspace }}/build"
+          -A "${{ matrix.cmake_arch }}"
+          -DCMAKE_BUILD_TYPE=Release
           ${{ steps.vcpkg.outputs.vcpkg-cmake-config }}
-          -S ${{ github.workspace }}/server
 
-      - name: Configure CMake
-        # Configure CMake in a 'build' subdirectory. `CMAKE_BUILD_TYPE` is only required if you are using a single-configuration generator such as make.
-        # See https://cmake.org/cmake/help/latest/variable/CMAKE_BUILD_TYPE.html?highlight=cmake_build_type
-        if: ${{ matrix.os == 'windows-latest' }}
-        run: >
-          cmake -B ${{ steps.strings.outputs.build-output-dir }}
-          -DCMAKE_CXX_COMPILER=${{ matrix.cpp_compiler }}
-          -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
-          -DCMAKE_BUILD_TYPE=${{ matrix.build_type }}
-          -A ${{ matrix.arch == 'x86' && 'Win32' || matrix.arch }}
-          ${{ steps.vcpkg.outputs.vcpkg-cmake-config }}
-          -S ${{ github.workspace }}/server
+      - name: Build all CMake targets
+        run: cmake --build "${{ github.workspace }}/build" --config Release --parallel
 
-      - name: Build
-        # Build your program with the given configuration. Note that --config is needed because the default Windows generator is a multi-config generator (Visual Studio generator).
-        run: cmake --build ${{ steps.strings.outputs.build-output-dir }} --config ${{ matrix.build_type }}
+      - name: Run native tests
+        run: ctest --test-dir "${{ github.workspace }}/build" --build-config Release --output-on-failure
 
-      - name: Verify Windows extension executables
-        if: ${{ matrix.os == 'windows-latest' }}
+      - name: Verify extension executables
         shell: pwsh
         run: |
-          $artifactDirectory = Join-Path '${{ steps.strings.outputs.build-output-dir }}' 'sqfvm_language_server/Release'
+          $artifactDirectory = Join-Path '${{ github.workspace }}/build' 'sqfvm_language_server/Release'
           @('sqfvm_language_server.exe', 'sqfvm_debug_adapter.exe') | ForEach-Object {
             $artifactPath = Join-Path $artifactDirectory $_
             if (-not (Test-Path -LiteralPath $artifactPath -PathType Leaf)) {
@@ -143,62 +77,65 @@ jobs:
             }
           }
 
-      - name: Verify Linux extension executables
-        if: ${{ matrix.os == 'ubuntu-latest' }}
-        shell: bash
-        run: |
-          test -x "${{ steps.strings.outputs.build-output-dir }}/sqfvm_language_server/sqfvm_language_server"
-          test -x "${{ steps.strings.outputs.build-output-dir }}/sqfvm_language_server/sqfvm_debug_adapter"
-
-      #    - name: Test
-      #      working-directory: ${{ steps.strings.outputs.build-output-dir }}
-      #      # Execute tests defined by the CMake configuration. Note that --build-config is needed because the default Windows generator is a multi-config generator (Visual Studio generator).
-      #      # See https://cmake.org/cmake/help/latest/manual/ctest.1.html for more detail
-      #      run: ctest --build-config ${{ matrix.build_type }}
-
-      - name: Upload binary
+      - name: Upload native binaries
         uses: actions/upload-artifact@v7
-        if: ${{ matrix.os == 'windows-latest' }}
         with:
-          name: ${{ matrix.platform }}-${{ matrix.arch }}
+          name: ${{ matrix.artifact_name }}
           if-no-files-found: error
           path: |
-            .\build\sqfvm_language_server\Release\*.dll
-            .\build\sqfvm_language_server\Release\*.exe
+            ./build/sqfvm_language_server/Release/*.dll
+            ./build/sqfvm_language_server/Release/sqfvm_language_server.exe
+            ./build/sqfvm_language_server/Release/sqfvm_debug_adapter.exe
 
-      - name: Upload binary
-        uses: actions/upload-artifact@v7
-        if: ${{ matrix.os == 'ubuntu-latest' }}
-        with:
-          name: ${{ matrix.platform }}
-          if-no-files-found: error
-          path: |
-            ./build/sqfvm_language_server/sqfvm_language_server
-            ./build/sqfvm_language_server/sqfvm_debug_adapter
-
-  deploy:
+  package:
+    name: Package VS Code extension
     needs: build
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/checkout@v7
-      - name: Download binaries
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download native binaries
         uses: actions/download-artifact@v8
         with:
-          path: ./clients/vscode/bin/
-      - name: Restore Linux executable permissions
+          pattern: windows-*
+          path: ./clients/vscode/bin
+
+      - name: Verify packaged binary layout
+        shell: bash
         run: |
-          if [ -f ./clients/vscode/bin/linux/sqfvm_language_server ]; then
-            chmod +x ./clients/vscode/bin/linux/sqfvm_language_server ./clients/vscode/bin/linux/sqfvm_debug_adapter
-          fi
-      - uses: actions/setup-node@v7
+          set -euo pipefail
+          for architecture in windows-x86 windows-x64; do
+            test -f "./clients/vscode/bin/${architecture}/sqfvm_language_server.exe"
+            test -f "./clients/vscode/bin/${architecture}/sqfvm_debug_adapter.exe"
+          done
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: npm
           cache-dependency-path: ./clients/vscode/package-lock.json
 
-      - name: Install dependencies
+      - name: Install extension dependencies
         working-directory: ./clients/vscode
         run: npm ci
+
+      - name: Verify release version
+        if: github.event_name == 'release'
+        working-directory: ./clients/vscode
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          package_version="$(node -p "require('./package.json').version")"
+          tag_version="${RELEASE_TAG#v}"
+          if [[ "${package_version}" != "${tag_version}" ]]; then
+            echo "package.json version (${package_version}) does not match release tag (${RELEASE_TAG})." >&2
+            exit 1
+          fi
 
       - name: Compile extension
         working-directory: ./clients/vscode
@@ -206,12 +143,59 @@ jobs:
 
       - name: Package extension
         working-directory: ./clients/vscode
-        run: npx vsce package --no-yarn
-        
-      - name: Upload extension
+        run: npm run package -- --out sqf-vm-language-server.vsix
+
+      - name: Verify VSIX contents
+        working-directory: ./clients/vscode
+        shell: bash
+        run: |
+          set -euo pipefail
+          contents="$(unzip -Z1 sqf-vm-language-server.vsix)"
+          for architecture in windows-x86 windows-x64; do
+            grep -Fqx "extension/bin/${architecture}/sqfvm_language_server.exe" <<< "${contents}"
+            grep -Fqx "extension/bin/${architecture}/sqfvm_debug_adapter.exe" <<< "${contents}"
+          done
+
+      - name: Upload VSIX
         uses: actions/upload-artifact@v7
         with:
-          name: VSCode extension
+          name: vscode-extension
           if-no-files-found: error
-          path: |
-            ./clients/vscode/*.vsix
+          path: ./clients/vscode/sqf-vm-language-server.vsix
+
+  publish:
+    name: Publish to VS Code Marketplace
+    needs: package
+    if: ${{ (github.event_name == 'release' && !github.event.release.prerelease) || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    runs-on: ubuntu-latest
+    environment: vscode-marketplace
+    concurrency:
+      group: vscode-marketplace-publish
+      cancel-in-progress: false
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Download VSIX
+        uses: actions/download-artifact@v8
+        with:
+          name: vscode-extension
+          path: ./dist
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: ./clients/vscode/package-lock.json
+
+      - name: Install publishing tool
+        working-directory: ./clients/vscode
+        run: npm ci --ignore-scripts
+
+      - name: Publish packaged extension
+        working-directory: ./clients/vscode
+        env:
+          VSCE_PAT: ${{ secrets.VSCE_PAT }}
+        run: npx vsce publish --no-yarn --packagePath ../../dist/sqf-vm-language-server.vsix

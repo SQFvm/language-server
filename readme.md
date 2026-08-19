@@ -10,6 +10,10 @@ ToDo
 
 # Development
 
+Builds, tests, VSIX packaging, and Visual Studio Marketplace publishing run in GitHub Actions.
+Repository administrators can follow the [publishing setup and release guide](docs/publishing.md)
+to configure the Marketplace credential and publish a release without a local build.
+
 ## Quick Start Guide
 0.  Clone this repository using `git clone REPOSITORY --recursive`
 1.  Download NodeJS
