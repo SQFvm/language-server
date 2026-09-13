@@ -85,6 +85,7 @@ async function activateLanguageServer(context: vscode.ExtensionContext) {
         // Register the server for plain text documents
         documentSelector: [
             {language: "sqf"},
+            {language: "sqc"},
             {language: "cppext"},
             // Include fragments are parsed in the context of their owning SQF or
             // Arma config translation unit. Forward their unsaved text without
