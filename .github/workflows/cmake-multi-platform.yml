@@ -88,7 +88,7 @@ jobs:
             ./build/sqfvm_language_server/Release/sqfvm_debug_adapter.exe
 
   package:
-    name: Package VS Code extension
+    name: Package VS Code extension (win32-x64)
     needs: build
     runs-on: ubuntu-latest
 
@@ -99,17 +99,15 @@ jobs:
       - name: Download native binaries
         uses: actions/download-artifact@v8
         with:
-          pattern: windows-*
-          path: ./clients/vscode/bin
+          name: windows-x64
+          path: ./clients/vscode/bin/windows-x64
 
       - name: Verify packaged binary layout
         shell: bash
         run: |
           set -euo pipefail
-          for architecture in windows-x86 windows-x64; do
-            test -f "./clients/vscode/bin/${architecture}/sqfvm_language_server.exe"
-            test -f "./clients/vscode/bin/${architecture}/sqfvm_debug_adapter.exe"
-          done
+          test -f "./clients/vscode/bin/windows-x64/sqfvm_language_server.exe"
+          test -f "./clients/vscode/bin/windows-x64/sqfvm_debug_adapter.exe"
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -143,25 +141,26 @@ jobs:
 
       - name: Package extension
         working-directory: ./clients/vscode
-        run: npm run package -- --out sqf-vm-language-server.vsix
+        run: npm run package -- --target win32-x64 --out sqf-vm-language-server-win32-x64.vsix
 
       - name: Verify VSIX contents
         working-directory: ./clients/vscode
         shell: bash
         run: |
           set -euo pipefail
-          contents="$(unzip -Z1 sqf-vm-language-server.vsix)"
-          for architecture in windows-x86 windows-x64; do
-            grep -Fqx "extension/bin/${architecture}/sqfvm_language_server.exe" <<< "${contents}"
-            grep -Fqx "extension/bin/${architecture}/sqfvm_debug_adapter.exe" <<< "${contents}"
-          done
+          vsix="sqf-vm-language-server-win32-x64.vsix"
+          contents="$(unzip -Z1 "${vsix}")"
+          manifest="$(unzip -p "${vsix}" extension.vsixmanifest)"
+          grep -Fqx "extension/bin/windows-x64/sqfvm_language_server.exe" <<< "${contents}"
+          grep -Fqx "extension/bin/windows-x64/sqfvm_debug_adapter.exe" <<< "${contents}"
+          grep -Fq 'TargetPlatform="win32-x64"' <<< "${manifest}"
 
       - name: Upload VSIX
         uses: actions/upload-artifact@v7
         with:
-          name: vscode-extension
+          name: vscode-extension-win32-x64
           if-no-files-found: error
-          path: ./clients/vscode/sqf-vm-language-server.vsix
+          path: ./clients/vscode/sqf-vm-language-server-win32-x64.vsix
 
   publish:
     name: Publish to VS Code Marketplace
@@ -180,7 +179,7 @@ jobs:
       - name: Download VSIX
         uses: actions/download-artifact@v8
         with:
-          name: vscode-extension
+          name: vscode-extension-win32-x64
           path: ./dist
 
       - name: Set up Node.js
@@ -198,4 +197,4 @@ jobs:
         working-directory: ./clients/vscode
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
-        run: npx vsce publish --no-yarn --packagePath ../../dist/sqf-vm-language-server.vsix
+        run: npx vsce publish --no-yarn --packagePath ../../dist/sqf-vm-language-server-win32-x64.vsix

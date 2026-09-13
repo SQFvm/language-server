@@ -2,9 +2,11 @@
 
 The `Build and publish VS Code extension` GitHub Actions workflow builds the complete native
 server project for Windows x86 and x64, runs its native tests, compiles the TypeScript client,
-packages one VSIX containing both architectures, and publishes stable GitHub Releases to the
-Visual Studio Marketplace. Pull requests and pushes to `master` perform the same build and
-packaging checks without publishing.
+packages a `win32-x64` VSIX, and publishes stable GitHub Releases to the Visual Studio
+Marketplace. The targeted package ensures that the Marketplace only offers the extension on a
+platform for which the VSIX contains native executables. The x86 build remains as native CI
+coverage; current `vsce` releases do not support a `win32-ia32` Marketplace target. Pull
+requests and pushes to `master` perform the same build and packaging checks without publishing.
 
 ## One-time setup
 
@@ -38,8 +40,8 @@ supported GitHub Actions flow for Visual Studio Marketplace publishing.
 3. Create a GitHub Release from that commit with a tag matching the package version, such as
    `v0.2.22`, and publish the release.
 4. Approve the `vscode-marketplace` deployment if environment reviewers are enabled.
-5. Download the `vscode-extension` artifact from the workflow run if a copy of the exact VSIX
-   sent to the Marketplace is needed.
+5. Download the `vscode-extension-win32-x64` artifact from the workflow run if a copy of the
+   exact VSIX sent to the Marketplace is needed.
 
 The workflow rejects a release when its tag (with an optional leading `v`) differs from the
 extension version. Draft releases do not trigger it. GitHub prereleases are built and packaged
