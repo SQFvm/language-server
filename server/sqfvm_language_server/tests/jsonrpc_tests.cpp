@@ -146,6 +146,35 @@ namespace {
                && messages.front()["error"].value("code", 0) == -32601;
     }
 
+    bool request_ids_preserve_their_json_type_and_value() {
+        const auto numeric_string = frame(
+                R"({"jsonrpc":"2.0","id":"1","method":"sqfvm/notImplemented","params":{}})");
+        const auto nonnumeric_string = frame(
+                R"({"jsonrpc":"2.0","id":"client-request-alpha","method":"sqfvm/notImplemented","params":{}})");
+        const auto signed_integer = frame(
+                R"({"jsonrpc":"2.0","id":-7,"method":"sqfvm/notImplemented","params":{}})");
+        std::stringstream input(numeric_string + nonnumeric_string + signed_integer);
+        std::stringstream output;
+        {
+            jsonrpc rpc(input, output, jsonrpc::join, jsonrpc::skip);
+            while (!rpc.input_exhausted()) {
+                while (rpc.handle_single_message()) {
+                }
+                if (!rpc.input_exhausted())
+                    rpc.wait_for_message();
+            }
+        }
+
+        const auto messages = parse_framed_messages(output.str());
+        return messages.size() == 3
+               && messages[0]["id"].is_string()
+               && messages[0]["id"] == "1"
+               && messages[1]["id"].is_string()
+               && messages[1]["id"] == "client-request-alpha"
+               && messages[2]["id"].is_number_integer()
+               && messages[2]["id"] == -7;
+    }
+
     bool server_request_responses_are_not_treated_as_requests() {
         std::stringstream input(frame(R"({"jsonrpc":"2.0","id":0,"result":{"accepted":true}})"));
         std::stringstream output;
@@ -333,6 +362,10 @@ int main() {
     if (!server_request_responses_are_not_treated_as_requests()) {
         std::cerr << "JSON-RPC response dispatch regression failed.\n";
         return 5;
+    }
+    if (!request_ids_preserve_their_json_type_and_value()) {
+        std::cerr << "JSON-RPC request ID preservation regression failed.\n";
+        return 9;
     }
     if (!initialize_accepts_protocol_nulls_and_optional_client_fields()) {
         std::cerr << "Initialize null/optional-field regression failed.\n";

@@ -10,6 +10,7 @@
 #include <exception>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -41,8 +42,10 @@ class jsonrpc {
 
 public:
     struct rpcmessage {
+        using id_type = nlohmann::json;
+
         std::string protocol_version;
-        std::optional<size_t> id;
+        std::optional<id_type> id;
         std::string method;
         std::optional<nlohmann::json> result;
         std::optional<nlohmann::json> params;
@@ -51,17 +54,17 @@ public:
         [[maybe_unused]] rpcmessage()
                 : protocol_version("2.0"), id({}), method({}), result(), params(), error() {}
 
-        [[maybe_unused]] rpcmessage(std::optional<size_t> id, std::string method)
+        [[maybe_unused]] rpcmessage(std::optional<id_type> id, std::string method)
                 : protocol_version("2.0"), id(id), method(std::move(method)), result(), params(), error() {}
 
-        [[maybe_unused]] rpcmessage(std::optional<size_t> id, std::string method, nlohmann::json params)
+        [[maybe_unused]] rpcmessage(std::optional<id_type> id, std::string method, nlohmann::json params)
                 : protocol_version("2.0"), id(id), method(std::move(method)), result(), params(std::move(params)), error() {}
 
-        [[maybe_unused]] rpcmessage(std::optional<size_t> id, nlohmann::json result)
+        [[maybe_unused]] rpcmessage(std::optional<id_type> id, nlohmann::json result)
                 : protocol_version("2.0"), id(id), method({}), result(std::move(result)), params(), error() {}
 
         [[nodiscard]] static rpcmessage error_response(
-                std::optional<size_t> id,
+                std::optional<id_type> id,
                 std::int64_t code,
                 std::string message,
                 std::optional<nlohmann::json> data = std::nullopt) {
@@ -100,13 +103,11 @@ public:
             rpcmessage res;
             res.protocol_version = json.contains("jsonrpc") ? json["jsonrpc"].get<std::string>() : std::string();
             if (json.contains("id")) {
-                if (json["id"].is_string()) {
-                    res.id = std::stoull(json["id"].get<std::string>());
-                } else if (json["id"].is_number_unsigned()) {
-                    res.id = json["id"].get<size_t>();
-                } else if (json["id"].is_number_integer()) {
-                    const auto signed_id = json["id"].get<std::int64_t>();
-                    res.id = signed_id >= 0 ? std::optional<size_t>(static_cast<size_t>(signed_id)) : std::nullopt;
+                if (json["id"].is_string() || json["id"].is_number_integer()) {
+                    // JSON-RPC requires responses to echo the request ID with the
+                    // same JSON type and value. Keep the parsed JSON scalar rather
+                    // than coercing string or signed IDs into a native counter.
+                    res.id = json["id"];
                 } else {
                     res.id = std::nullopt;
                 }
@@ -251,11 +252,23 @@ public:
             && (frame.message.result.has_value() || frame.message.error.has_value())) {
             response_handler handler;
             if (frame.message.id.has_value()) {
-                std::lock_guard response_lock(m_state->response_mutex);
-                auto pending = m_state->response_handlers.find(*frame.message.id);
-                if (pending != m_state->response_handlers.end()) {
-                    handler = std::move(pending->second);
-                    m_state->response_handlers.erase(pending);
+                std::optional<size_t> local_id;
+                if (frame.message.id->is_number_unsigned()) {
+                    const auto id = frame.message.id->get<std::uint64_t>();
+                    if (id <= std::numeric_limits<size_t>::max())
+                        local_id = static_cast<size_t>(id);
+                } else if (frame.message.id->is_number_integer()) {
+                    const auto id = frame.message.id->get<std::int64_t>();
+                    if (id >= 0 && static_cast<std::uint64_t>(id) <= std::numeric_limits<size_t>::max())
+                        local_id = static_cast<size_t>(id);
+                }
+                if (local_id.has_value()) {
+                    std::lock_guard response_lock(m_state->response_mutex);
+                    auto pending = m_state->response_handlers.find(*local_id);
+                    if (pending != m_state->response_handlers.end()) {
+                        handler = std::move(pending->second);
+                        m_state->response_handlers.erase(pending);
+                    }
                 }
             }
             if (handler) {
