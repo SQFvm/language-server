@@ -445,8 +445,7 @@ bool sqfvm::language_server::language_server::scan_workspace(
                                     .is_translation_unit = is_translation_unit,
                             });
                         }
-                    } else if (iequal(path.filename().string(), "$PBOPREFIX$")
-                               || iequal(path.filename().string(), "$PBOPREFIX$.txt")) {
+                    } else if (is_pboprefix_path(path)) {
                         pboprefix_files.push_back(path);
                     }
                 }
@@ -1305,7 +1304,7 @@ void sqfvm::language_server::language_server::mark_all_files_as_outdated() {
 bool sqfvm::language_server::language_server::index_deleted_path(const std::filesystem::path &path) {
     if (is_ignored_path(path) || path_is_same_or_descendant_of(path, m_lsp_folder.parent_path()))
         return false;
-    if (iequal(path.filename().string(), "$PBOPREFIX$")) {
+    if (is_pboprefix_path(path)) {
         remove_pboprefix_mapping(path);
         mark_all_files_as_outdated();
         debug_print_sqfvm_vpath_start_parameters();
@@ -1356,7 +1355,7 @@ bool sqfvm::language_server::language_server::index_created_path(const std::file
     }
     if (!std::filesystem::is_regular_file(path, type_error) || type_error)
         return false;
-    if (iequal(path.filename().string(), "$PBOPREFIX$")) {
+    if (is_pboprefix_path(path)) {
         add_or_update_pboprefix_mapping_logging(path);
         mark_all_files_as_outdated();
         debug_print_sqfvm_vpath_start_parameters();
@@ -1393,7 +1392,7 @@ bool sqfvm::language_server::language_server::index_changed_path(const std::file
     std::error_code type_error;
     if (!std::filesystem::is_regular_file(path, type_error) || type_error)
         return false;
-    if (iequal(path.filename().string(), "$PBOPREFIX$")) {
+    if (is_pboprefix_path(path)) {
         add_or_update_pboprefix_mapping_logging(path);
         mark_all_files_as_outdated();
         debug_print_sqfvm_vpath_start_parameters();

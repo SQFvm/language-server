@@ -296,7 +296,7 @@ void sqfvm::language_server::language_server::on_textDocument_didChange(
         return;
     const auto &path = *path_opt;
 
-    if (iequal(path.filename().string(), "$PBOPREFIX$")) {
+    if (is_pboprefix_path(path)) {
         // We intentionally ignore the results here to delay the update of the mapping until the user saves the file
         window_log(::lsp::data::message_type::Info, [&](auto &sstream) {
             sstream << "Detected change in '"
@@ -322,7 +322,7 @@ void sqfvm::language_server::language_server::on_textDocument_didSave(
     if (!path.has_value())
         return;
 
-    if (iequal(path->filename().string(), "$PBOPREFIX$")) {
+    if (is_pboprefix_path(*path)) {
         std::lock_guard<std::mutex> lock(m_analyze_mutex);
         add_or_update_pboprefix_mapping_logging(*path);
         mark_all_files_as_outdated();

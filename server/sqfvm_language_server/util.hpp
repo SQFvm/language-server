@@ -105,6 +105,11 @@ inline static bool iequal(std::string_view left, std::string_view right) {
     });
 }
 
+inline static bool is_pboprefix_path(const std::filesystem::path &path) {
+    const auto filename = path.filename().string();
+    return iequal(filename, "$PBOPREFIX$") || iequal(filename, "$PBOPREFIX$.txt");
+}
+
 inline static uint64_t unix_timestamp() {
     return (uint64_t) std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count();

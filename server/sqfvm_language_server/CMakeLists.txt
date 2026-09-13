@@ -145,4 +145,21 @@ if(BUILD_TESTING)
             slibsqfvm
     )
     add_test(NAME sqfvm_database_case_tests COMMAND sqfvm_database_case_tests)
+
+    add_executable(sqfvm_util_tests
+            tests/util_tests.cpp
+    )
+    set_target_properties(sqfvm_util_tests PROPERTIES
+            CXX_STANDARD 20
+            CXX_STANDARD_REQUIRED ON
+            CXX_EXTENSIONS OFF
+    )
+    sqfvm_enable_language_server_warnings(sqfvm_util_tests)
+    target_link_libraries(sqfvm_util_tests PRIVATE
+            nlohmann_json::nlohmann_json
+            unofficial::sqlite3::sqlite3
+            sqlite_orm::sqlite_orm
+            slibsqfvm
+    )
+    add_test(NAME sqfvm_util_tests COMMAND sqfvm_util_tests)
 endif()
