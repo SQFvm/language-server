@@ -1365,6 +1365,7 @@ bool sqfvm::language_server::language_server::index_created_path(const std::file
 
     const bool is_translation_unit = supports_path(path);
     auto file_opt = get_file_from_path(path, false);
+    const bool resurrected_file = file_opt.has_value() && file_opt->is_deleted;
     const bool newly_discovered_include = !file_opt.has_value()
                                               && !is_translation_unit
                                               && is_likely_include_path(path);
@@ -1376,10 +1377,13 @@ bool sqfvm::language_server::language_server::index_created_path(const std::file
     file.is_deleted = false;
     file.is_outdated = is_translation_unit;
     m_context->storage().update(file);
-    if (newly_discovered_include)
+    if (newly_discovered_include || resurrected_file) {
+        // Deletion removes include edges, so a tombstoned file no longer has
+        // enough dependency information to identify its former owners.
         mark_all_files_as_outdated();
-    else
+    } else {
         mark_related_files_as_outdated(file);
+    }
     return true;
 }
 
@@ -1398,6 +1402,7 @@ bool sqfvm::language_server::language_server::index_changed_path(const std::file
 
     const bool is_translation_unit = supports_path(path);
     auto file_opt = get_file_from_path(path, false);
+    const bool resurrected_file = file_opt.has_value() && file_opt->is_deleted;
     const bool newly_discovered_include = !file_opt.has_value()
                                               && !is_translation_unit
                                               && is_likely_include_path(path);
@@ -1409,10 +1414,13 @@ bool sqfvm::language_server::language_server::index_changed_path(const std::file
     file.is_outdated = is_translation_unit;
     file.is_deleted = false;
     m_context->storage().update(file);
-    if (newly_discovered_include)
+    if (newly_discovered_include || resurrected_file) {
+        // Some watchers report atomic replacement as Changed rather than
+        // Created. Treat either event as a resurrection of the tombstone.
         mark_all_files_as_outdated();
-    else
+    } else {
         mark_related_files_as_outdated(file);
+    }
     return true;
 }
 
